@@ -39,12 +39,12 @@ No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron, no `libcurl`/`libssl`/`li
 - `ffmpeg` (optional, recommended for merging `yt-dlp` `bestvideo+bestaudio` streams)
 
 **Build:**
-- `gcc` (C11), `make`, `pkg-config`, `wayland-protocols`, `wayland-scanner`
+- `gcc` (C11), `make`, `pkg-config`, [`kbit`](../kbit) (sibling `../kbit` or installed via `pkg-config kbit`)
 
 On Arch Linux:
 
 ```sh
-sudo pacman -S --needed wayland wayland-protocols libxkbcommon curl yt-dlp ffmpeg tor
+sudo pacman -S --needed wayland libxkbcommon curl yt-dlp ffmpeg tor
 ```
 
 `kdown` starts and stops its own private Tor client automatically while open — you do **not** need to enable `tor.service` in the background.

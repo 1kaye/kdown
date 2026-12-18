@@ -17,15 +17,7 @@
 #include <unistd.h>
 
 bool ipc_socket_path(char *buf, size_t cap) {
-    if (!buf || cap == 0) return false;
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    int n;
-    if (rt && *rt) {
-        n = snprintf(buf, cap, "%s/kdown.sock", rt);
-    } else {
-        n = snprintf(buf, cap, "/tmp/kdown-%lu.sock", (unsigned long)getuid());
-    }
-    return n > 0 && (size_t)n < cap;
+    return kbit_ipc_socket_path(KDOWN_APP_ID, false, buf, cap);
 }
 
 /* ---- Minimal, fuzz-safe JSON parser for Firefox Native Messaging ---- */
@@ -548,40 +540,31 @@ bool ipc_write_native_frame(int fd, const char *json, size_t len) {
     return write_exact(fd, json, len);
 }
 
-/* ---- Non-blocking Unix Domain Socket Server ---- */
+/* ---- Non-blocking Unix Domain Socket Server (backed by kbit_ipc) ---- */
 
 void ipc_server_reset(ipc_server_t *srv) {
-    if (!srv) return;
-    memset(srv, 0, sizeof(*srv));
-    srv->listen_fd = -1;
-    for (int i = 0; i < IPC_MAX_CLIENTS; i++) {
-        srv->clients[i].fd = -1;
-    }
-}
-
-static bool fill_sockaddr(struct sockaddr_un *sa, const char *path) {
-    memset(sa, 0, sizeof(*sa));
-    sa->sun_family = AF_UNIX;
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(sa->sun_path)) return false;
-    memcpy(sa->sun_path, path, len + 1);
-    return true;
+    kbit_ipc_server_reset(srv);
 }
 
 bool ipc_server_init(ipc_server_t *srv, const char *path_override) {
     if (!srv) return false;
-    ipc_server_reset(srv);
+    kbit_ipc_server_reset(srv);
 
+    char path[sizeof(srv->sock_path)];
     if (path_override && *path_override) {
-        snprintf(srv->sock_path, sizeof(srv->sock_path), "%s", path_override);
-    } else if (!ipc_socket_path(srv->sock_path, sizeof(srv->sock_path))) {
+        snprintf(path, sizeof(path), "%s", path_override);
+    } else if (!ipc_socket_path(path, sizeof(path))) {
         return false;
     }
 
-    struct sockaddr_un sa;
-    if (!fill_sockaddr(&sa, srv->sock_path)) return false;
-
     /* Probe if another live kdown instance already owns the socket */
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    size_t plen = strlen(path);
+    if (plen == 0 || plen >= sizeof(sa.sun_path)) return false;
+    memcpy(sa.sun_path, path, plen + 1);
+
     int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (probe >= 0) {
         if (connect(probe, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
@@ -590,145 +573,26 @@ bool ipc_server_init(ipc_server_t *srv, const char *path_override) {
         }
         close(probe);
     }
-    unlink(srv->sock_path);
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-
-    mode_t old_mask = umask(0077);
-    int brc = bind(fd, (struct sockaddr *)&sa, sizeof(sa));
-    umask(old_mask);
-    if (brc != 0) {
-        close(fd);
-        return false;
-    }
-    chmod(srv->sock_path, 0600);
-
-    if (listen(fd, 8) != 0) {
-        close(fd);
-        unlink(srv->sock_path);
-        return false;
-    }
-
-    srv->listen_fd = fd;
-    return true;
+    return kbit_ipc_server_init(srv, path);
 }
 
 void ipc_server_close(ipc_server_t *srv) {
-    if (!srv) return;
-    for (int i = 0; i < IPC_MAX_CLIENTS; i++) {
-        if (srv->clients[i].fd >= 0) {
-            close(srv->clients[i].fd);
-            srv->clients[i].fd = -1;
-            srv->clients[i].len = 0;
-        }
-    }
-    if (srv->listen_fd >= 0) {
-        close(srv->listen_fd);
-        srv->listen_fd = -1;
-        if (srv->sock_path[0]) {
-            unlink(srv->sock_path);
-        }
-    }
+    kbit_ipc_server_close(srv);
 }
 
 void ipc_server_accept(ipc_server_t *srv) {
-    if (!srv || srv->listen_fd < 0) return;
-    for (;;) {
-        int cfd = accept4(srv->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        int slot = -1;
-        for (int i = 0; i < IPC_MAX_CLIENTS; i++) {
-            if (srv->clients[i].fd < 0) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
-            close(cfd);
-        } else {
-            srv->clients[slot].fd = cfd;
-            srv->clients[slot].len = 0;
-        }
-    }
+    kbit_ipc_server_accept(srv);
 }
 
 void ipc_server_read_client(ipc_server_t *srv, int slot, ipc_line_cb cb, void *user) {
-    if (!srv || slot < 0 || slot >= IPC_MAX_CLIENTS) return;
-    ipc_client_t *cl = &srv->clients[slot];
-    if (cl->fd < 0) return;
-
-    bool close_client = false;
-    for (;;) {
-        size_t avail = sizeof(cl->buf) - 1 - cl->len;
-        if (avail == 0) {
-            /* Line exceeded buffer cap -> drop client safely */
-            close_client = true;
-            break;
-        }
-        ssize_t n = read(cl->fd, cl->buf + cl->len, avail);
-        if (n > 0) {
-            cl->len += (size_t)n;
-            cl->buf[cl->len] = '\0';
-
-            /* Dispatch every complete '\n'-terminated line */
-            char *start = cl->buf;
-            char *nl;
-            while ((nl = memchr(start, '\n', (size_t)(cl->buf + cl->len - start))) != NULL) {
-                *nl = '\0';
-                if (cb && *start) cb(start, user);
-                start = nl + 1;
-            }
-            size_t rem = (size_t)(cl->buf + cl->len - start);
-            if (start != cl->buf && rem > 0) {
-                memmove(cl->buf, start, rem);
-            }
-            cl->len = rem;
-            cl->buf[cl->len] = '\0';
-        } else if (n == 0) {
-            /* EOF: flush any trailing unterminated line */
-            if (cl->len > 0) {
-                cl->buf[cl->len] = '\0';
-                if (cb) cb(cl->buf, user);
-                cl->len = 0;
-            }
-            close_client = true;
-            break;
-        } else {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            close_client = true;
-            break;
-        }
-    }
-
-    if (close_client) {
-        close(cl->fd);
-        cl->fd = -1;
-        cl->len = 0;
-    }
+    kbit_ipc_server_read_client(srv, slot, cb, user);
 }
 
 /* ---- Client Send & Auto-Launch ---- */
 
 bool ipc_send_line(const char *sock_path, const char *line, size_t len) {
-    if (!sock_path || !*sock_path || !line || len == 0) return false;
-    struct sockaddr_un sa;
-    if (!fill_sockaddr(&sa, sock_path)) return false;
-
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return false;
-    }
-    bool ok = write_exact(fd, line, len);
-    close(fd);
-    return ok;
+    return kbit_ipc_send_line(sock_path, line, len);
 }
 
 bool ipc_launch_and_send(const char *sock_path, const char *line, size_t len) {

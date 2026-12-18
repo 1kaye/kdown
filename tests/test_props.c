@@ -1,8 +1,8 @@
 #include "config.h"
 #include "dl.h"
 #include "ipc.h"
+#include "kbit.h"
 #include "kdown.h"
-#include "picker.h"
 #include "rules.h"
 #include "ui.h"
 #include "ytdlp.h"
@@ -311,7 +311,7 @@ static void prop_fuzz_picker_uri(void) {
             memmove(buf + 8, buf, len + 1);
             memcpy(buf, "file:///", 8);
         }
-        if (picker_decode_uri(buf, out, sizeof(out))) {
+        if (kbit_picker_decode_uri(buf, out, sizeof(out))) {
             assert(out[0] != '\0');
             assert(strcmp(out, "-") != 0);
         }

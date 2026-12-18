@@ -1,12 +1,13 @@
 #ifndef KDOWN_IPC_H
 #define KDOWN_IPC_H
 
+#include "kbit.h"
 #include "kdown.h"
 #include <stdbool.h>
 #include <stddef.h>
 
-#define IPC_MAX_CLIENTS      4
-#define IPC_CLIENT_BUF_SIZE  16384
+#define IPC_MAX_CLIENTS      KBIT_IPC_MAX_CLIENTS
+#define IPC_CLIENT_BUF_SIZE  KBIT_IPC_BUF_SIZE
 #define IPC_NATIVE_MAX_FRAME (1024u * 1024u)
 
 typedef struct {
@@ -18,19 +19,9 @@ typedef struct {
     size_t media_count;
 } ipc_native_msg_t;
 
-typedef struct {
-    int fd;
-    char buf[IPC_CLIENT_BUF_SIZE];
-    size_t len;
-} ipc_client_t;
-
-typedef struct {
-    int listen_fd;
-    char sock_path[KDOWN_MAX_PATH];
-    ipc_client_t clients[IPC_MAX_CLIENTS];
-} ipc_server_t;
-
-typedef void (*ipc_line_cb)(const char *line, void *user);
+typedef kbit_ipc_client_t ipc_client_t;
+typedef kbit_ipc_server_t ipc_server_t;
+typedef kbit_ipc_line_cb  ipc_line_cb;
 
 /* Socket path helper */
 bool ipc_socket_path(char *buf, size_t cap);

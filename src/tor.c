@@ -1,20 +1,17 @@
 #include "tor.h"
 #include "config.h"
 #include "dl.h"
+#include "kbit.h"
 #include "ytdlp.h"
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 static pid_t waitpid_eintr_tor(pid_t pid, int *wstatus, int options) {
@@ -100,38 +97,21 @@ static bool tor_data_dir(char *out, size_t cap) {
 
 static bool ensure_tor_data_dir(char *out, size_t cap) {
     if (!tor_data_dir(out, cap)) return false;
-    if (!config_mkdir_p(out)) return false;
+    if (!kbit_mkdir_p(out)) return false;
     if (chmod(out, 0700) != 0) return false;
     return true;
 }
 
 void tor_mgr_stop(kdown_tor_t *tor) {
     if (!tor) return;
-    if (tor->pipe_fd >= 0) {
-        close(tor->pipe_fd);
-        tor->pipe_fd = -1;
-    }
-    if (tor->pid > 0) {
-        pid_t pid = tor->pid;
-        kill(-pid, SIGTERM);
+    kbit_proc_t proc;
+    kbit_proc_init(&proc);
+    proc.pid = tor->pid > 0 ? tor->pid : -1;
+    proc.pipe_fd = tor->pipe_fd;
+    kbit_proc_kill(&proc, 400);
 
-        int wst = 0;
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000L }; /* 5 ms */
-        bool reaped = false;
-        for (int i = 0; i < 80; i++) { /* up to 400 ms for clean Tor shutdown */
-            pid_t r = waitpid_eintr_tor(pid, &wst, WNOHANG);
-            if (r == pid || (r < 0 && errno == ECHILD)) {
-                reaped = true;
-                break;
-            }
-            nanosleep(&ts, NULL);
-        }
-        if (!reaped) {
-            kill(-pid, SIGKILL);
-            waitpid_eintr_tor(pid, &wst, 0);
-        }
-        tor->pid = 0;
-    }
+    tor->pid = 0;
+    tor->pipe_fd = -1;
     tor->ready = false;
     tor->external = false;
     tor->bootstrap_pct = 0;
@@ -158,17 +138,13 @@ bool tor_mgr_sync(kdown_tor_t *tor, const kdown_privacy_t *priv) {
         return false;
     }
 
-    /* Already running our managed Tor on this exact endpoint */
     if (tor->pid > 0 && tor->port == port && strcmp(tor->host, host) == 0) {
         return true;
     }
-
-    /* Endpoint changed -> stop previous managed Tor */
     if (tor->pid > 0) {
         tor_mgr_stop(tor);
     }
 
-    /* If an external Tor daemon is already reachable on this endpoint, reuse it */
     if (dl_probe_tcp_reachable(host, port, 120)) {
         tor->external = true;
         tor->ready = true;
@@ -184,21 +160,17 @@ bool tor_mgr_sync(kdown_tor_t *tor, const kdown_privacy_t *priv) {
     tor->bootstrap_pct = 0;
 
     if (!tor_mgr_is_loopback_host(host)) {
-        snprintf(tor->last_err, sizeof(tor->last_err),
-                 "Remote Tor proxy unreachable");
+        snprintf(tor->last_err, sizeof(tor->last_err), "Remote Tor proxy unreachable");
         return false;
     }
-
     if (!ytdlp_has_binary("tor")) {
-        snprintf(tor->last_err, sizeof(tor->last_err),
-                 "tor binary not installed");
+        snprintf(tor->last_err, sizeof(tor->last_err), "tor binary not installed");
         return false;
     }
 
     char data_dir[KDOWN_MAX_PATH];
     if (!ensure_tor_data_dir(data_dir, sizeof(data_dir))) {
-        snprintf(tor->last_err, sizeof(tor->last_err),
-                 "Cannot create Tor cache directory");
+        snprintf(tor->last_err, sizeof(tor->last_err), "Cannot create Tor cache directory");
         return false;
     }
 
@@ -216,70 +188,27 @@ bool tor_mgr_sync(kdown_tor_t *tor, const kdown_privacy_t *priv) {
         snprintf(socks_arg, sizeof(socks_arg), "127.0.0.1:%u", (unsigned)port);
     }
 
-    int pfd[2];
-    if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0) {
-        snprintf(tor->last_err, sizeof(tor->last_err), "Failed to create pipe for tor");
+    char *argv[] = {
+        "tor",
+        "--ignore-missing-torrc",
+        "-f", torrc_path,
+        "--SocksPort", socks_arg,
+        "--DataDirectory", data_dir,
+        "--ClientOnly", "1",
+        "--AvoidDiskWrites", "1",
+        "--RunAsDaemon", "0",
+        "--Log", "notice stdout",
+        NULL
+    };
+
+    kbit_proc_t proc;
+    if (!kbit_proc_spawn(&proc, argv, true, NULL)) {
+        snprintf(tor->last_err, sizeof(tor->last_err), "Failed to start managed tor");
         return false;
     }
 
-    pid_t ppid_before = getpid();
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        snprintf(tor->last_err, sizeof(tor->last_err), "Failed to fork tor");
-        return false;
-    }
-
-    if (pid == 0) {
-        /* Guarantee Tor terminates automatically if kdown dies unexpectedly */
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() != ppid_before) {
-            _exit(1);
-        }
-
-        setsid();
-        signal(SIGCHLD, SIG_DFL);
-        signal(SIGPIPE, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGINT, SIG_DFL);
-
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-
-        int fl = fcntl(pfd[1], F_GETFL, 0);
-        if (fl >= 0) fcntl(pfd[1], F_SETFL, fl & ~O_NONBLOCK);
-
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[0]);
-        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
-
-        char *argv[] = {
-            "tor",
-            "--ignore-missing-torrc",
-            "-f", torrc_path,
-            "--SocksPort", socks_arg,
-            "--DataDirectory", data_dir,
-            "--ClientOnly", "1",
-            "--AvoidDiskWrites", "1",
-            "--RunAsDaemon", "0",
-            "--Log", "notice stdout",
-            NULL
-        };
-        execvp("tor", argv);
-        const char *msg = "[err] Failed to execute tor binary\n";
-        ssize_t unused = write(STDERR_FILENO, msg, strlen(msg));
-        (void)unused;
-        _exit(127);
-    }
-
-    close(pfd[1]);
-    tor->pid = pid;
-    tor->pipe_fd = pfd[0];
+    tor->pid = proc.pid;
+    tor->pipe_fd = proc.pipe_fd;
     tor->ready = false;
     tor->external = false;
     tor->bootstrap_pct = 0;
@@ -295,12 +224,17 @@ bool tor_mgr_poll(kdown_tor_t *tor, bool *just_ready, bool *exited) {
     if (exited) *exited = false;
     if (!tor || tor->pipe_fd < 0) return false;
 
+    kbit_proc_t proc;
+    kbit_proc_init(&proc);
+    proc.pid = tor->pid > 0 ? tor->pid : -1;
+    proc.pipe_fd = tor->pipe_fd;
+
     bool changed = false;
     bool eof = false;
     char rbuf[2048];
 
     for (;;) {
-        ssize_t n = read(tor->pipe_fd, rbuf, sizeof(rbuf));
+        ssize_t n = kbit_proc_read(&proc, rbuf, sizeof(rbuf));
         if (n > 0) {
             for (ssize_t i = 0; i < n; i++) {
                 char c = rbuf[i];
@@ -327,16 +261,15 @@ bool tor_mgr_poll(kdown_tor_t *tor, bool *just_ready, bool *exited) {
                     tor->line_buf[tor->line_len++] = c;
                 }
             }
-        } else if (n == 0) {
-            eof = true;
-            break;
+        } else if (n == -1) {
+            break; /* EAGAIN */
         } else {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             eof = true;
             break;
         }
     }
+
+    tor->pipe_fd = proc.pipe_fd;
 
     if (eof) {
         if (tor->line_len > 0) {
@@ -347,19 +280,12 @@ bool tor_mgr_poll(kdown_tor_t *tor, bool *just_ready, bool *exited) {
                                tor->last_err, sizeof(tor->last_err));
             tor->line_len = 0;
         }
-        close(tor->pipe_fd);
-        tor->pipe_fd = -1;
-
         if (tor->pid > 0) {
             int wst = 0;
             pid_t r = waitpid_eintr_tor(tor->pid, &wst, WNOHANG);
-            if (r == 0) {
-                r = waitpid_eintr_tor(tor->pid, &wst, 0);
-            }
-            (void)r;
+            if (r == 0) (void)waitpid_eintr_tor(tor->pid, &wst, 0);
             tor->pid = 0;
         }
-
         tor->ready = false;
         tor->bootstrap_pct = 0;
         if (exited) *exited = true;

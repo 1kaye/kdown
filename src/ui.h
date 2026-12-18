@@ -1,12 +1,17 @@
 #ifndef KDOWN_UI_H
 #define KDOWN_UI_H
 
-#include <stdint.h>
-
+#include "kbit.h"
 #include "kdown.h"
 
-/* Render the full kdown frame into an XRGB8888 pixel buffer.
- * Pure C11 with zero Wayland dependencies (safe to link in unit tests). */
+#include <stdint.h>
+
+/* Immediate-mode kbit_ui draw entry point (zero Wayland dependencies, zero malloc).
+ * Renders the full kdown frame into ui->canvas, populates ui->nodes with stable IDs
+ * for kbit_test / KBIT_INSPECT, and reports any clicked element in *out_clicked. */
+void ui_draw(kbit_ui_t *ui, const kdown_state_t *st, kdown_hit_t *out_clicked);
+
+/* Render the full kdown frame into an XRGB8888 pixel buffer (headless/legacy wrapper). */
 void ui_render(uint32_t *px, int w, int h, int stride_px, int scale,
                const kdown_state_t *st);
 

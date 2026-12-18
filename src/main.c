@@ -1,17 +1,14 @@
 #include "config.h"
 #include "dl.h"
 #include "ipc.h"
+#include "kbit.h"
 #include "kdown.h"
-#include "picker.h"
 #include "rules.h"
 #include "tor.h"
 #include "ui.h"
-#include "wl.h"
 #include "ytdlp.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -20,38 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #define KDOWN_VERSION "0.2.0"
-
-static volatile sig_atomic_t g_stop_requested = 0;
-static volatile sig_atomic_t g_sigchld_received = 0;
-
-static void on_term_signal(int sig) {
-    (void)sig;
-    g_stop_requested = 1;
-}
-
-static void on_chld_signal(int sig) {
-    (void)sig;
-    g_sigchld_received = 1;
-}
-
-static void install_signal_handlers(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; /* No SA_RESTART so poll() wakes cleanly */
-    sa.sa_handler = on_term_signal;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-
-    sa.sa_flags = SA_NOCLDSTOP;
-    sa.sa_handler = on_chld_signal;
-    sigaction(SIGCHLD, &sa, NULL);
-}
 
 typedef enum {
     PICK_NONE = 0,
@@ -63,16 +32,20 @@ typedef enum {
 } picker_target_t;
 
 typedef struct {
-    struct kdown_wl *wl;
+    kbit_wl_t *wl;
+    kbit_ui_t ui;
+    kbit_loop_t loop;
+
     kdown_state_t st;
     kdown_config_t cfg;
     char cfg_path[KDOWN_MAX_PATH];
     ipc_server_t ipc;
     ytdlp_probe_t probe;
     kdown_tor_t tor;
-    kdown_picker_t picker;
+    kbit_picker_t picker;
     picker_target_t picker_target;
     int picker_index;
+    int status_timer_id;
 
     /* Deferred media probe while on-demand Tor is bootstrapping */
     bool pending_probe;
@@ -82,24 +55,43 @@ typedef struct {
     size_t pending_extra_count;
 
     bool has_ffmpeg;
-    bool dirty;
-    bool quit;
     int pw;
     int ph;
     int ui_scale;
-    wl_cursor_t cur_cursor;
+    char win_title[64];
 } kdown_app_t;
 
-static int64_t now_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+static void sync_loop_fds(kdown_app_t *app);
+
+static void mark_dirty(kdown_app_t *app) {
+    kbit_loop_mark_dirty(&app->loop);
 }
 
-static int min_timeout(int cur, int64_t target_ms, int64_t now_ms) {
-    int64_t d = target_ms - now_ms;
-    int ms = (d <= 0) ? 0 : (d > INT_MAX ? INT_MAX : (int)d);
-    return (cur < 0 || ms < cur) ? ms : cur;
+static void on_status_timer(int timer_id, void *user) {
+    kdown_app_t *app = (kdown_app_t *)user;
+    if (app->status_timer_id == timer_id) {
+        app->status_timer_id = 0;
+    }
+    if (app->st.status_msg[0] && app->st.status_until_ms > 0 &&
+        kbit_now_ms() >= app->st.status_until_ms) {
+        app->st.status_msg[0] = '\0';
+        app->st.status_until_ms = 0;
+        mark_dirty(app);
+    }
+}
+
+static void set_status(kdown_app_t *app, const char *msg, int duration_ms) {
+    if (app->status_timer_id > 0) {
+        kbit_loop_cancel_timer(&app->loop, app->status_timer_id);
+        app->status_timer_id = 0;
+    }
+    int64_t now = kbit_now_ms();
+    kdown_state_set_status(&app->st, msg, now, duration_ms);
+    if (msg && *msg && duration_ms > 0) {
+        app->status_timer_id = kbit_loop_add_timer(&app->loop, duration_ms, 0,
+                                                   on_status_timer, app);
+    }
+    mark_dirty(app);
 }
 
 static void refresh_privacy_status(kdown_app_t *app) {
@@ -119,14 +111,14 @@ static void refresh_privacy_status(kdown_app_t *app) {
         }
     }
 
-    app->st.privacy_checked_ms = now_mono_ms();
+    app->st.privacy_checked_ms = kbit_now_ms();
     if (ok != app->st.privacy_proxy_ok ||
         starting != app->st.tor_starting ||
         pct != app->st.tor_bootstrap_pct) {
         app->st.privacy_proxy_ok = ok;
         app->st.tor_starting = starting;
         app->st.tor_bootstrap_pct = pct;
-        app->dirty = true;
+        mark_dirty(app);
     }
 }
 
@@ -134,6 +126,7 @@ static void sync_tor_manager(kdown_app_t *app) {
     if (!app) return;
     tor_mgr_sync(&app->tor, &app->st.settings.privacy);
     refresh_privacy_status(app);
+    sync_loop_fds(app);
 }
 
 static int pump_downloads_if_ready(kdown_app_t *app) {
@@ -141,7 +134,9 @@ static int pump_downloads_if_ready(kdown_app_t *app) {
     if (app->st.settings.privacy.mode == PRIV_TOR && tor_mgr_is_starting(&app->tor)) {
         return 0;
     }
-    return dl_pump_queue(&app->st, app->has_ffmpeg);
+    int started = dl_pump_queue(&app->st, app->has_ffmpeg);
+    if (started > 0) sync_loop_fds(app);
+    return started;
 }
 
 static void save_current_config(kdown_app_t *app) {
@@ -177,22 +172,21 @@ static void update_title(kdown_app_t *app) {
     for (size_t i = 0; i < app->st.dl_count; i++) {
         if (app->st.dls[i].status == DL_RUNNING) running++;
     }
-    char title[64];
     if (running > 0) {
-        snprintf(title, sizeof(title), "kdown (%d downloading)", running);
+        snprintf(app->win_title, sizeof(app->win_title), "kdown (%d downloading)", running);
     } else if (app->st.mode == MODE_PROBING) {
-        snprintf(title, sizeof(title), "kdown - fetching...");
+        snprintf(app->win_title, sizeof(app->win_title), "kdown - fetching...");
     } else if (app->st.mode == MODE_PICKER) {
-        snprintf(title, sizeof(title),
+        snprintf(app->win_title, sizeof(app->win_title),
                  app->st.picker_kind == DL_KIND_FILE
                      ? "kdown - confirm file"
                      : "kdown - select video");
     } else if (app->st.mode == MODE_SETTINGS) {
-        snprintf(title, sizeof(title), "kdown - rules & privacy");
+        snprintf(app->win_title, sizeof(app->win_title), "kdown - rules & privacy");
     } else {
-        snprintf(title, sizeof(title), "kdown");
+        snprintf(app->win_title, sizeof(app->win_title), "kdown");
     }
-    wl_set_title(app->wl, title);
+    kbit_wl_set_title(app->wl, app->win_title);
 }
 
 static void refresh_picker_media_destinations(kdown_app_t *app) {
@@ -214,9 +208,7 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
                                 const char *kind_hint,
                                 const char *const *extra, size_t extra_count) {
     if (!ytdlp_is_valid_url(url)) {
-        kdown_state_set_status(&app->st, "Invalid URL (expected http:// or https://)",
-                               now_mono_ms(), 3000);
-        app->dirty = true;
+        set_status(app, "Invalid URL (expected http:// or https://)", 3000);
         return;
     }
 
@@ -227,9 +219,7 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
     }
 
     if (app->st.settings.privacy.https_only && !dl_is_https_url(url)) {
-        kdown_state_set_status(&app->st, "Privacy block: HTTPS-only rejects http://",
-                               now_mono_ms(), 4500);
-        app->dirty = true;
+        set_status(app, "Privacy block: HTTPS-only rejects http://", 4500);
         return;
     }
 
@@ -265,13 +255,14 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
         app->st.cand_sel = 0;
         app->st.cand_scroll = 0;
         app->st.mode = MODE_PICKER;
-        kdown_state_set_status(&app->st, NULL, 0, 0);
+        set_status(app, NULL, 0);
         update_title(app);
-        app->dirty = true;
+        sync_loop_fds(app);
+        mark_dirty(app);
         return;
     }
 
-    /* If managed Tor is still bootstrapping, hold the probe cleanly until 100% */
+    /* Hold media probe cleanly while on-demand Tor bootstraps to 100% */
     if (app->st.settings.privacy.mode == PRIV_TOR && tor_mgr_is_starting(&app->tor)) {
         ytdlp_probe_cancel(&app->probe);
         kdown_state_clear_candidates(&app->st);
@@ -292,23 +283,23 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
         snprintf(app->st.probe_title, sizeof(app->st.probe_title), "%s", title ? title : "");
         app->st.probe_err[0] = '\0';
         app->st.mode = MODE_PROBING;
-        kdown_state_set_status(&app->st, NULL, 0, 0);
+        set_status(app, NULL, 0);
         update_title(app);
-        app->dirty = true;
+        sync_loop_fds(app);
+        mark_dirty(app);
         return;
     }
 
     app->pending_probe = false;
     if (!ytdlp_probe_start(&app->probe, &app->st, url, title, extra, extra_count,
                            &app->st.settings.privacy)) {
-        kdown_state_set_status(&app->st,
-                               app->st.probe_err[0] ? app->st.probe_err : "Failed to start yt-dlp",
-                               now_mono_ms(), 4500);
+        set_status(app, app->st.probe_err[0] ? app->st.probe_err : "Failed to start yt-dlp", 4500);
     } else {
-        kdown_state_set_status(&app->st, NULL, 0, 0);
+        set_status(app, NULL, 0);
     }
     update_title(app);
-    app->dirty = true;
+    sync_loop_fds(app);
+    mark_dirty(app);
 }
 
 static bool extract_first_url(const char *data, size_t len, char *out, size_t cap) {
@@ -356,7 +347,7 @@ static void begin_edit(kdown_app_t *app, kdown_edit_target_t target, int index,
              (int)(sizeof(st->edit_buf) - 1), initial ? initial : "");
     st->edit_cursor = strlen(st->edit_buf);
     sync_dir_edit_compat(st);
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void cancel_edit(kdown_app_t *app) {
@@ -368,7 +359,7 @@ static void cancel_edit(kdown_app_t *app) {
     st->edit_cursor = 0;
     st->new_ext_pending[0] = '\0';
     sync_dir_edit_compat(st);
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
@@ -380,13 +371,11 @@ static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
     while (len > 1 && expanded[len - 1] == '/') expanded[--len] = '\0';
 
     if (!expanded[0]) {
-        kdown_state_set_status(st, "Folder path cannot be empty", now_mono_ms(), 3000);
-        app->dirty = true;
+        set_status(app, "Folder path cannot be empty", 3000);
         return;
     }
     if (!config_mkdir_p(expanded)) {
-        kdown_state_set_status(st, "Cannot access or create folder", now_mono_ms(), 3500);
-        app->dirty = true;
+        set_status(app, "Cannot access or create folder", 3500);
         return;
     }
 
@@ -394,19 +383,15 @@ static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
         case PICK_TOP_DIR:
             kdown_state_set_download_dir(st, expanded);
             save_current_config(app);
-            kdown_state_set_status(st, "Default download folder saved", now_mono_ms(), 2500);
+            set_status(app, "Default download folder saved", 2500);
             break;
         case PICK_PICKER_OVERRIDE:
-            snprintf(st->picker_dest_override, sizeof(st->picker_dest_override),
-                     "%s", expanded);
+            snprintf(st->picker_dest_override, sizeof(st->picker_dest_override), "%s", expanded);
             for (size_t i = 0; i < st->cand_count; i++) {
-                snprintf(st->cands[i].dest_dir, sizeof(st->cands[i].dest_dir),
-                         "%s", expanded);
-                snprintf(st->cands[i].rule_label, sizeof(st->cands[i].rule_label),
-                         "Custom");
+                snprintf(st->cands[i].dest_dir, sizeof(st->cands[i].dest_dir), "%s", expanded);
+                snprintf(st->cands[i].rule_label, sizeof(st->cands[i].rule_label), "Custom");
             }
-            kdown_state_set_status(st, "Destination overridden for this download",
-                                   now_mono_ms(), 2500);
+            set_status(app, "Destination overridden for this download", 2500);
             break;
         case PICK_SET_CAT:
             if (idx >= 0 && idx < CAT_COUNT) {
@@ -415,14 +400,14 @@ static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
                     snprintf(st->download_dir, sizeof(st->download_dir), "%s", expanded);
                 }
                 save_current_config(app);
-                kdown_state_set_status(st, "Category folder saved", now_mono_ms(), 2500);
+                set_status(app, "Category folder saved", 2500);
             }
             break;
         case PICK_SET_EXT:
             if (idx >= 0 && (size_t)idx < st->settings.ext_rule_count) {
                 snprintf(st->settings.ext_rules[idx].dir, KDOWN_MAX_PATH, "%s", expanded);
                 save_current_config(app);
-                kdown_state_set_status(st, "Extension rule updated", now_mono_ms(), 2500);
+                set_status(app, "Extension rule updated", 2500);
             }
             break;
         case PICK_SET_NEW_EXT:
@@ -432,10 +417,9 @@ static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
                     char msg[128];
                     snprintf(msg, sizeof(msg), "Added rule .%s -> %s",
                              st->new_ext_pending, expanded);
-                    kdown_state_set_status(st, msg, now_mono_ms(), 3000);
+                    set_status(app, msg, 3000);
                 } else {
-                    kdown_state_set_status(st, "Failed to add extension rule",
-                                           now_mono_ms(), 3000);
+                    set_status(app, "Failed to add extension rule", 3000);
                 }
                 st->new_ext_pending[0] = '\0';
             }
@@ -443,7 +427,7 @@ static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
         case PICK_NONE:
             break;
     }
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void trigger_folder_select(kdown_app_t *app, picker_target_t ptarget,
@@ -451,13 +435,13 @@ static void trigger_folder_select(kdown_app_t *app, picker_target_t ptarget,
                                   const char *initial_dir, const char *prompt,
                                   bool force_inline) {
     if (!force_inline && app->st.file_dialog) {
-        if (app->picker.pipe_fd >= 0) return; /* Picker already open */
-        if (picker_open_dir(&app->picker,
-                            (initial_dir && *initial_dir) ? initial_dir : app->st.download_dir)) {
+        if (app->picker.pipe_fd >= 0) return;
+        const char *init = (initial_dir && *initial_dir) ? initial_dir : app->st.download_dir;
+        if (kbit_picker_open_dir(&app->picker, init, NULL)) {
             app->picker_target = ptarget;
             app->picker_index = index;
-            kdown_state_set_status(&app->st, "Choose folder...", now_mono_ms(), 3000);
-            app->dirty = true;
+            set_status(app, "Choose folder...", 3000);
+            sync_loop_fds(app);
             return;
         }
     }
@@ -472,7 +456,6 @@ static void commit_edit(kdown_app_t *app) {
     char buf[KDOWN_MAX_PATH];
     snprintf(buf, sizeof(buf), "%s", st->edit_buf);
 
-    /* Trim leading/trailing whitespace */
     char *s = buf;
     while (*s && isspace((unsigned char)*s)) s++;
     size_t slen = strlen(s);
@@ -506,7 +489,7 @@ static void commit_edit(kdown_app_t *app) {
                      sizeof(st->settings.privacy.proxy_url), "%s", s);
             save_current_config(app);
             refresh_privacy_status(app);
-            kdown_state_set_status(st, "Proxy URL saved", now_mono_ms(), 2500);
+            set_status(app, "Proxy URL saved", 2500);
             break;
         case EDIT_SET_DOH_URL:
             if (!*s || dl_is_https_url(s)) {
@@ -514,17 +497,15 @@ static void commit_edit(kdown_app_t *app) {
                          sizeof(st->settings.privacy.doh_url), "%s", s);
                 save_current_config(app);
                 refresh_privacy_status(app);
-                kdown_state_set_status(st, "DoH URL saved", now_mono_ms(), 2500);
+                set_status(app, "DoH URL saved", 2500);
             } else {
-                kdown_state_set_status(st, "DoH URL must start with https://",
-                                       now_mono_ms(), 3500);
+                set_status(app, "DoH URL must start with https://", 3500);
             }
             break;
         case EDIT_SET_NEW_EXT: {
             char norm[KDOWN_MAX_EXT];
             if (!rules_normalize_ext(s, norm, sizeof(norm))) {
-                kdown_state_set_status(st, "Invalid extension (example: pdf or tar.gz)",
-                                       now_mono_ms(), 3500);
+                set_status(app, "Invalid extension (example: pdf or tar.gz)", 3500);
                 break;
             }
             snprintf(st->new_ext_pending, sizeof(st->new_ext_pending), "%s", norm);
@@ -537,7 +518,7 @@ static void commit_edit(kdown_app_t *app) {
         case EDIT_NONE:
             break;
     }
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void start_selected_downloads(kdown_app_t *app) {
@@ -552,13 +533,9 @@ static void start_selected_downloads(kdown_app_t *app) {
         const kdown_candidate_t *c = &st->cands[idx];
         const char *dest = st->picker_dest_override[0] ? st->picker_dest_override : c->dest_dir;
         if (c->kind == DL_KIND_FILE) {
-            if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) {
-                added++;
-            }
+            if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) added++;
         } else {
-            if (kdown_state_add_download(st, c->url, c->title, dest, st->quality)) {
-                added++;
-            }
+            if (kdown_state_add_download(st, c->url, c->title, dest, st->quality)) added++;
         }
     } else {
         for (size_t i = 0; i < st->cand_count; i++) {
@@ -566,13 +543,9 @@ static void start_selected_downloads(kdown_app_t *app) {
             const kdown_candidate_t *c = &st->cands[i];
             const char *dest = st->picker_dest_override[0] ? st->picker_dest_override : c->dest_dir;
             if (c->kind == DL_KIND_FILE) {
-                if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) {
-                    added++;
-                }
+                if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) added++;
             } else {
-                if (kdown_state_add_download(st, c->url, c->title, dest, st->quality)) {
-                    added++;
-                }
+                if (kdown_state_add_download(st, c->url, c->title, dest, st->quality)) added++;
             }
         }
     }
@@ -595,18 +568,16 @@ static void start_selected_downloads(kdown_app_t *app) {
     if (added > 0) {
         char msg[80];
         if (was_file) {
-            snprintf(msg, sizeof(msg), "Queued %d file download%s",
-                     added, added == 1 ? "" : "s");
+            snprintf(msg, sizeof(msg), "Queued %d file download%s", added, added == 1 ? "" : "s");
         } else {
             snprintf(msg, sizeof(msg), "Queued %d download%s (%s)",
-                     added, added == 1 ? "" : "s",
-                     kdown_quality_label(st->quality));
+                     added, added == 1 ? "" : "s", kdown_quality_label(st->quality));
         }
-        kdown_state_set_status(st, msg, now_mono_ms(), 2500);
+        set_status(app, msg, 2500);
     }
     save_current_config(app);
     update_title(app);
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void toggle_settings_mode(kdown_app_t *app) {
@@ -617,6 +588,7 @@ static void toggle_settings_mode(kdown_app_t *app) {
         if (st->mode == MODE_PROBING) {
             app->pending_probe = false;
             ytdlp_probe_cancel(&app->probe);
+            sync_loop_fds(app);
         }
         st->mode = MODE_SETTINGS;
         refresh_privacy_status(app);
@@ -626,7 +598,7 @@ static void toggle_settings_mode(kdown_app_t *app) {
                      ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS));
     }
     update_title(app);
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void activate_settings_row(kdown_app_t *app, size_t row, bool force_inline) {
@@ -639,15 +611,15 @@ static void activate_settings_row(kdown_app_t *app, size_t row, bool force_inlin
             (kdown_privacy_mode_t)((st->settings.privacy.mode + 1) % PRIV_COUNT);
         save_current_config(app);
         sync_tor_manager(app);
-        app->dirty = true;
+        mark_dirty(app);
     } else if (row == SET_ROW_PRIV_STRICT) {
         st->settings.privacy.strict_privacy = !st->settings.privacy.strict_privacy;
         save_current_config(app);
-        app->dirty = true;
+        mark_dirty(app);
     } else if (row == SET_ROW_PRIV_HTTPS) {
         st->settings.privacy.https_only = !st->settings.privacy.https_only;
         save_current_config(app);
-        app->dirty = true;
+        mark_dirty(app);
     } else if (row == SET_ROW_PRIV_PROXY_URL) {
         begin_edit(app, EDIT_SET_PROXY_URL, 0, "Proxy URL (socks5h://...):",
                    st->settings.privacy.proxy_url);
@@ -685,12 +657,123 @@ static void delete_settings_ext_rule(kdown_app_t *app, size_t ridx) {
                      ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS));
         char msg[80];
         snprintf(msg, sizeof(msg), "Removed .%s rule", removed);
-        kdown_state_set_status(st, msg, now_mono_ms(), 2500);
-        app->dirty = true;
+        set_status(app, msg, 2500);
     }
 }
 
-/* ---- Wayland Callbacks ---- */
+/* ---- Immediate-Mode UI Dispatch ---- */
+
+static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
+    kdown_state_t *st = &app->st;
+    switch (hit.kind) {
+        case HIT_DIR_BAR:
+            if (st->edit_target != EDIT_TOP_DIR) {
+                trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
+                                      st->download_dir, "Default folder:", false);
+            }
+            break;
+        case HIT_PRIVACY_BADGE:
+            if (st->edit_target != EDIT_NONE) cancel_edit(app);
+            if (st->mode != MODE_SETTINGS) toggle_settings_mode(app);
+            break;
+        case HIT_SETTINGS_BTN:
+            if (st->edit_target != EDIT_NONE) cancel_edit(app);
+            toggle_settings_mode(app);
+            break;
+        case HIT_QUALITY_PILL:
+            if (hit.index >= 0 && hit.index < QUAL_COUNT) {
+                st->quality = (kdown_quality_t)hit.index;
+                refresh_picker_media_destinations(app);
+                mark_dirty(app);
+            }
+            break;
+        case HIT_CAND_ROW:
+            if (hit.index >= 0 && (size_t)hit.index < st->cand_count) {
+                st->cand_sel = (size_t)hit.index;
+                st->cands[hit.index].selected = !st->cands[hit.index].selected;
+                mark_dirty(app);
+            }
+            break;
+        case HIT_PICKER_DIR_BTN: {
+            const char *cur = st->picker_dest_override[0]
+                              ? st->picker_dest_override
+                              : (st->cand_count > 0 && st->cands[0].dest_dir[0]
+                                     ? st->cands[0].dest_dir : st->download_dir);
+            trigger_folder_select(app, PICK_PICKER_OVERRIDE, EDIT_PICKER_DIR, 0,
+                                  cur, "Destination folder:", false);
+            break;
+        }
+        case HIT_DOWNLOAD_BTN:
+            start_selected_downloads(app);
+            break;
+        case HIT_CANCEL_BTN:
+            if (st->mode == MODE_PROBING) {
+                app->pending_probe = false;
+                ytdlp_probe_cancel(&app->probe);
+                st->mode = MODE_DOWNLOADS;
+                update_title(app);
+                sync_loop_fds(app);
+                mark_dirty(app);
+            } else if (st->mode == MODE_PICKER) {
+                kdown_state_clear_candidates(st);
+                st->mode = MODE_DOWNLOADS;
+                update_title(app);
+                mark_dirty(app);
+            } else if (st->mode == MODE_SETTINGS) {
+                st->mode = MODE_DOWNLOADS;
+                update_title(app);
+                mark_dirty(app);
+            }
+            break;
+        case HIT_DL_ROW:
+            if (hit.index >= 0 && (size_t)hit.index < st->dl_count) {
+                st->dl_sel = (size_t)hit.index;
+                mark_dirty(app);
+            }
+            break;
+        case HIT_SETTINGS_ROW:
+            if (hit.index >= 0 && (size_t)hit.index < kdown_settings_row_count(st)) {
+                st->settings_sel = (size_t)hit.index;
+                activate_settings_row(app, (size_t)hit.index, false);
+            }
+            break;
+        case HIT_SETTINGS_DEL_BTN:
+            if (hit.index >= 0 && (size_t)hit.index < st->settings.ext_rule_count) {
+                delete_settings_ext_rule(app, (size_t)hit.index);
+            }
+            break;
+        case HIT_NONE:
+            break;
+    }
+}
+
+static void draw_kdown_ui(kbit_ui_t *ui, void *user) {
+    kdown_app_t *app = (kdown_app_t *)user;
+    app->pw = ui->canvas.w;
+    app->ph = ui->canvas.h;
+    app->ui_scale = ui->canvas.scale > 0 ? ui->canvas.scale : 1;
+
+    if (app->wl && kbit_wl_uses_csd(app->wl)) {
+        kbit_csd_action_t act = kbit_csd_titlebar(ui, app->win_title,
+                                                  kbit_wl_is_maximized(app->wl));
+        if (act == KBIT_CSD_MOVE) kbit_wl_start_move(app->wl);
+        else if (act == KBIT_CSD_MAXIMIZE) kbit_wl_toggle_maximize(app->wl);
+        else if (act == KBIT_CSD_MINIMIZE) kbit_wl_minimize(app->wl);
+        else if (act == KBIT_CSD_CLOSE) kbit_loop_quit(&app->loop);
+    }
+
+    kdown_hit_t hit = { .kind = HIT_NONE, .index = -1 };
+    ui_draw(ui, &app->st, &hit);
+    if (hit.kind != HIT_NONE) {
+        handle_ui_hit(app, hit);
+        ui->wants_redraw = true;
+    } else if (ui->mouse_pressed && app->st.edit_target != EDIT_NONE) {
+        cancel_edit(app);
+        ui->wants_redraw = true;
+    }
+}
+
+/* ---- Wayland Input Callbacks ---- */
 
 static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const char *utf8) {
     kdown_state_t *st = &app->st;
@@ -705,11 +788,11 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
         commit_edit(app);
         return;
     }
-    if ((mods & WL_MOD_CTRL) && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
+    if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
         st->edit_buf[0] = '\0';
         st->edit_cursor = 0;
         sync_dir_edit_compat(st);
-        app->dirty = true;
+        mark_dirty(app);
         return;
     }
     if (sym == XKB_KEY_BackSpace) {
@@ -719,7 +802,7 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
                     len - st->edit_cursor + 1);
             st->edit_cursor--;
             sync_dir_edit_compat(st);
-            app->dirty = true;
+            mark_dirty(app);
         }
         return;
     }
@@ -729,7 +812,7 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
                     st->edit_buf + st->edit_cursor + 1,
                     len - st->edit_cursor);
             sync_dir_edit_compat(st);
-            app->dirty = true;
+            mark_dirty(app);
         }
         return;
     }
@@ -737,7 +820,7 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
         if (st->edit_cursor > 0) {
             st->edit_cursor--;
             sync_dir_edit_compat(st);
-            app->dirty = true;
+            mark_dirty(app);
         }
         return;
     }
@@ -745,23 +828,23 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
         if (st->edit_cursor < len) {
             st->edit_cursor++;
             sync_dir_edit_compat(st);
-            app->dirty = true;
+            mark_dirty(app);
         }
         return;
     }
     if (sym == XKB_KEY_Home) {
         st->edit_cursor = 0;
         sync_dir_edit_compat(st);
-        app->dirty = true;
+        mark_dirty(app);
         return;
     }
     if (sym == XKB_KEY_End) {
         st->edit_cursor = len;
         sync_dir_edit_compat(st);
-        app->dirty = true;
+        mark_dirty(app);
         return;
     }
-    if (!(mods & (WL_MOD_CTRL | WL_MOD_ALT | WL_MOD_LOGO)) && utf8 && utf8[0]) {
+    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && utf8 && utf8[0]) {
         size_t ulen = strlen(utf8);
         bool printable = true;
         for (size_t i = 0; i < ulen; i++) {
@@ -777,12 +860,13 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
             memcpy(st->edit_buf + st->edit_cursor, utf8, ulen);
             st->edit_cursor += ulen;
             sync_dir_edit_compat(st);
-            app->dirty = true;
+            mark_dirty(app);
         }
     }
 }
 
-static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
+static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, const char *utf8) {
+    (void)utf32;
     kdown_app_t *app = (kdown_app_t *)user;
     kdown_state_t *st = &app->st;
 
@@ -791,53 +875,48 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
         return;
     }
 
-    /* Global shortcuts */
-    if ((mods & WL_MOD_CTRL) && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
-        app->quit = true;
+    if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+        kbit_loop_quit(&app->loop);
         return;
     }
-    if (!(mods & (WL_MOD_CTRL | WL_MOD_ALT | WL_MOD_LOGO)) && sym == XKB_KEY_q) {
-        app->quit = true;
+    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_q) {
+        kbit_loop_quit(&app->loop);
         return;
     }
-    if ((mods & WL_MOD_CTRL) && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
+    if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
         char clip[4096];
         size_t clen = 0;
-        if (wl_clipboard_read(app->wl, clip, sizeof(clip), &clen)) {
+        if (kbit_wl_clipboard_read(app->wl, clip, sizeof(clip), &clen)) {
             char url[KDOWN_MAX_URL];
             if (extract_first_url(clip, clen, url, sizeof(url))) {
                 handle_incoming_url(app, url, NULL, NULL, "auto", NULL, 0);
             } else {
-                kdown_state_set_status(st, "Clipboard does not contain an HTTP(S) URL",
-                                       now_mono_ms(), 3000);
-                app->dirty = true;
+                set_status(app, "Clipboard does not contain an HTTP(S) URL", 3000);
             }
         } else {
-            kdown_state_set_status(st, "Clipboard is empty", now_mono_ms(), 2000);
-            app->dirty = true;
+            set_status(app, "Clipboard is empty", 2000);
         }
         return;
     }
-    if (!(mods & (WL_MOD_CTRL | WL_MOD_ALT | WL_MOD_LOGO)) && sym == XKB_KEY_s) {
+    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_s) {
         toggle_settings_mode(app);
         return;
     }
 
-    /* Mode-specific shortcuts */
     if (st->mode == MODE_SETTINGS) {
         size_t total = kdown_settings_row_count(st);
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS);
         if (sym == XKB_KEY_Escape) {
             st->mode = MODE_DOWNLOADS;
             update_title(app);
-            app->dirty = true;
+            mark_dirty(app);
             return;
         }
         if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
             if (total > 0 && st->settings_sel + 1 < total) {
                 st->settings_sel++;
                 clamp_scroll(total, st->settings_sel, &st->settings_scroll, vis);
-                app->dirty = true;
+                mark_dirty(app);
             }
             return;
         }
@@ -845,7 +924,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             if (st->settings_sel > 0) {
                 st->settings_sel--;
                 clamp_scroll(total, st->settings_sel, &st->settings_scroll, vis);
-                app->dirty = true;
+                mark_dirty(app);
             }
             return;
         }
@@ -855,7 +934,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                     (kdown_privacy_mode_t)((st->settings.privacy.mode + PRIV_COUNT - 1) % PRIV_COUNT);
                 save_current_config(app);
                 sync_tor_manager(app);
-                app->dirty = true;
+                mark_dirty(app);
             }
             return;
         }
@@ -865,7 +944,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                     (kdown_privacy_mode_t)((st->settings.privacy.mode + 1) % PRIV_COUNT);
                 save_current_config(app);
                 sync_tor_manager(app);
-                app->dirty = true;
+                mark_dirty(app);
             }
             return;
         }
@@ -896,9 +975,9 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             app->pending_probe = false;
             ytdlp_probe_cancel(&app->probe);
             st->mode = MODE_DOWNLOADS;
-            kdown_state_set_status(st, "Cancelled fetch", now_mono_ms(), 2000);
+            set_status(app, "Cancelled fetch", 2000);
             update_title(app);
-            app->dirty = true;
+            sync_loop_fds(app);
         }
         return;
     }
@@ -909,7 +988,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             kdown_state_clear_candidates(st);
             st->mode = MODE_DOWNLOADS;
             update_title(app);
-            app->dirty = true;
+            mark_dirty(app);
             return;
         }
         if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
@@ -930,7 +1009,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                 if (st->cand_count > 0 && st->cand_sel + 1 < st->cand_count) {
                     st->cand_sel++;
                     clamp_scroll(st->cand_count, st->cand_sel, &st->cand_scroll, vis);
-                    app->dirty = true;
+                    mark_dirty(app);
                 }
                 return;
             }
@@ -938,41 +1017,39 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                 if (st->cand_sel > 0) {
                     st->cand_sel--;
                     clamp_scroll(st->cand_count, st->cand_sel, &st->cand_scroll, vis);
-                    app->dirty = true;
+                    mark_dirty(app);
                 }
                 return;
             }
             if (sym == XKB_KEY_space) {
                 if (st->cand_sel < st->cand_count) {
                     st->cands[st->cand_sel].selected = !st->cands[st->cand_sel].selected;
-                    app->dirty = true;
+                    mark_dirty(app);
                 }
                 return;
             }
             if (sym == XKB_KEY_a) {
                 bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
-                for (size_t i = 0; i < st->cand_count; i++) {
-                    st->cands[i].selected = any_unselected;
-                }
-                app->dirty = true;
+                for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
+                mark_dirty(app);
                 return;
             }
             if (sym == XKB_KEY_Left || sym == XKB_KEY_h) {
                 st->quality = (kdown_quality_t)((st->quality + QUAL_COUNT - 1) % QUAL_COUNT);
                 refresh_picker_media_destinations(app);
-                app->dirty = true;
+                mark_dirty(app);
                 return;
             }
             if (sym == XKB_KEY_Right || sym == XKB_KEY_l || sym == XKB_KEY_Tab) {
                 st->quality = (kdown_quality_t)((st->quality + 1) % QUAL_COUNT);
                 refresh_picker_media_destinations(app);
-                app->dirty = true;
+                mark_dirty(app);
                 return;
             }
             if (sym >= XKB_KEY_1 && sym <= XKB_KEY_5) {
                 st->quality = (kdown_quality_t)(sym - XKB_KEY_1);
                 refresh_picker_media_destinations(app);
-                app->dirty = true;
+                mark_dirty(app);
                 return;
             }
         }
@@ -980,13 +1057,13 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
     }
 
     /* MODE_DOWNLOADS */
-    if (((mods & WL_MOD_CTRL) && (sym == XKB_KEY_o || sym == XKB_KEY_O)) ||
-        (!(mods & (WL_MOD_CTRL | WL_MOD_ALT | WL_MOD_LOGO)) && sym == XKB_KEY_d)) {
+    if (((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_o || sym == XKB_KEY_O)) ||
+        (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_d)) {
         trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
                               st->download_dir, "Default folder:", false);
         return;
     }
-    if (!(mods & (WL_MOD_CTRL | WL_MOD_ALT | WL_MOD_LOGO)) && sym == XKB_KEY_D) {
+    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_D) {
         trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
                               st->download_dir, "Default folder:", true);
         return;
@@ -997,13 +1074,13 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
         if (st->dl_count > 0 && st->dl_sel + 1 < st->dl_count) {
             st->dl_sel++;
             clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
-            app->dirty = true;
+            mark_dirty(app);
         }
     } else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
         if (st->dl_sel > 0) {
             st->dl_sel--;
             clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
-            app->dirty = true;
+            mark_dirty(app);
         }
     } else if (sym == XKB_KEY_c || sym == XKB_KEY_x) {
         if (st->dl_sel < st->dl_count) {
@@ -1011,14 +1088,13 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             if (dl->status == DL_RUNNING || dl->status == DL_QUEUED) {
                 dl_cancel_item(dl);
                 pump_downloads_if_ready(app);
-                kdown_state_set_status(st, "Cancelled & cleaned temporary files",
-                                       now_mono_ms(), 2500);
+                sync_loop_fds(app);
+                set_status(app, "Cancelled & cleaned temporary files", 2500);
                 update_title(app);
-                app->dirty = true;
             } else {
                 kdown_state_remove_download(st, st->dl_sel);
                 clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
-                app->dirty = true;
+                mark_dirty(app);
             }
         }
     } else if (sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) {
@@ -1026,8 +1102,9 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             kdown_state_remove_download(st, st->dl_sel);
             clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
             pump_downloads_if_ready(app);
+            sync_loop_fds(app);
             update_title(app);
-            app->dirty = true;
+            mark_dirty(app);
         }
     } else if (sym == XKB_KEY_r) {
         if (st->dl_sel < st->dl_count) {
@@ -1036,14 +1113,11 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                 dl->status = DL_QUEUED;
                 dl->percent = 0.0f;
                 dl->err_msg[0] = '\0';
-                if (st->settings.privacy.mode == PRIV_TOR) {
-                    sync_tor_manager(app);
-                } else {
-                    refresh_privacy_status(app);
-                }
+                if (st->settings.privacy.mode == PRIV_TOR) sync_tor_manager(app);
+                else refresh_privacy_status(app);
                 pump_downloads_if_ready(app);
                 update_title(app);
-                app->dirty = true;
+                mark_dirty(app);
             }
         }
     } else if (sym == XKB_KEY_C) {
@@ -1058,171 +1132,31 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             }
         }
         clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
-        app->dirty = true;
+        mark_dirty(app);
     }
 }
 
 static void on_pointer_move(void *user, int x, int y) {
     kdown_app_t *app = (kdown_app_t *)user;
-    kdown_state_t *st = &app->st;
-    kdown_hit_t hit = ui_hit_test(app->pw, app->ph, app->ui_scale, st, x, y);
-
-    bool new_hover_dir = (hit.kind == HIT_DIR_BAR);
-    bool new_hover_priv = (hit.kind == HIT_PRIVACY_BADGE);
-    bool new_hover_set = (hit.kind == HIT_SETTINGS_BTN);
-    int  new_hover_qual = (hit.kind == HIT_QUALITY_PILL) ? hit.index : -1;
-    bool new_hover_btn = (hit.kind == HIT_DOWNLOAD_BTN);
-    bool new_hover_cancel = (hit.kind == HIT_CANCEL_BTN);
-    bool new_hover_pdir = (hit.kind == HIT_PICKER_DIR_BTN);
-    int  new_hover_srow = (hit.kind == HIT_SETTINGS_ROW) ? hit.index : -1;
-    int  new_hover_sdel = (hit.kind == HIT_SETTINGS_DEL_BTN) ? hit.index : -1;
-
-    if (new_hover_dir != st->hover_dir ||
-        new_hover_priv != st->hover_privacy ||
-        new_hover_set != st->hover_settings_btn ||
-        new_hover_qual != st->hover_quality ||
-        new_hover_btn != st->hover_dl_btn ||
-        new_hover_cancel != st->hover_cancel_btn ||
-        new_hover_pdir != st->hover_picker_dir ||
-        new_hover_srow != st->hover_settings_row ||
-        new_hover_sdel != st->hover_settings_del) {
-        st->hover_dir = new_hover_dir;
-        st->hover_privacy = new_hover_priv;
-        st->hover_settings_btn = new_hover_set;
-        st->hover_quality = new_hover_qual;
-        st->hover_dl_btn = new_hover_btn;
-        st->hover_cancel_btn = new_hover_cancel;
-        st->hover_picker_dir = new_hover_pdir;
-        st->hover_settings_row = new_hover_srow;
-        st->hover_settings_del = new_hover_sdel;
-        app->dirty = true;
-    }
-
-    wl_cursor_t want = WL_CURSOR_DEFAULT;
-    if (hit.kind == HIT_DIR_BAR) {
-        want = st->dir_editing ? WL_CURSOR_TEXT : WL_CURSOR_POINTER;
-    } else if (hit.kind != HIT_NONE) {
-        want = WL_CURSOR_POINTER;
-    }
-    if (want != app->cur_cursor) {
-        app->cur_cursor = want;
-        wl_set_cursor(app->wl, want);
-    }
-}
-
-static void on_pointer_leave(void *user) {
-    kdown_app_t *app = (kdown_app_t *)user;
-    kdown_state_t *st = &app->st;
-    if (st->hover_dir || st->hover_privacy || st->hover_settings_btn ||
-        st->hover_quality != -1 || st->hover_dl_btn || st->hover_cancel_btn ||
-        st->hover_picker_dir || st->hover_settings_row != -1 ||
-        st->hover_settings_del != -1) {
-        st->hover_dir = false;
-        st->hover_privacy = false;
-        st->hover_settings_btn = false;
-        st->hover_quality = -1;
-        st->hover_dl_btn = false;
-        st->hover_cancel_btn = false;
-        st->hover_picker_dir = false;
-        st->hover_settings_row = -1;
-        st->hover_settings_del = -1;
-        app->dirty = true;
-    }
+    kbit_ui_mouse_move(&app->ui, x, y);
+    mark_dirty(app);
 }
 
 static void on_pointer_button(void *user, int x, int y, uint32_t button, bool pressed) {
     kdown_app_t *app = (kdown_app_t *)user;
-    kdown_state_t *st = &app->st;
-    if (!pressed || button != WL_BTN_LEFT) return;
-
-    kdown_hit_t hit = ui_hit_test(app->pw, app->ph, app->ui_scale, st, x, y);
-    switch (hit.kind) {
-        case HIT_DIR_BAR:
-            if (st->edit_target != EDIT_TOP_DIR) {
-                trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
-                                      st->download_dir, "Default folder:", false);
-            }
-            break;
-        case HIT_PRIVACY_BADGE:
-            if (st->edit_target != EDIT_NONE) cancel_edit(app);
-            if (st->mode != MODE_SETTINGS) {
-                toggle_settings_mode(app);
-            }
-            break;
-        case HIT_SETTINGS_BTN:
-            if (st->edit_target != EDIT_NONE) cancel_edit(app);
-            toggle_settings_mode(app);
-            break;
-        case HIT_QUALITY_PILL:
-            if (hit.index >= 0 && hit.index < QUAL_COUNT) {
-                st->quality = (kdown_quality_t)hit.index;
-                refresh_picker_media_destinations(app);
-                app->dirty = true;
-            }
-            break;
-        case HIT_CAND_ROW:
-            if (hit.index >= 0 && (size_t)hit.index < st->cand_count) {
-                st->cand_sel = (size_t)hit.index;
-                st->cands[hit.index].selected = !st->cands[hit.index].selected;
-                app->dirty = true;
-            }
-            break;
-        case HIT_PICKER_DIR_BTN: {
-            const char *cur = st->picker_dest_override[0]
-                              ? st->picker_dest_override
-                              : (st->cand_count > 0 && st->cands[0].dest_dir[0]
-                                     ? st->cands[0].dest_dir : st->download_dir);
-            trigger_folder_select(app, PICK_PICKER_OVERRIDE, EDIT_PICKER_DIR, 0,
-                                  cur, "Destination folder:", false);
-            break;
-        }
-        case HIT_DOWNLOAD_BTN:
-            start_selected_downloads(app);
-            break;
-        case HIT_CANCEL_BTN:
-            if (st->mode == MODE_PROBING) {
-                app->pending_probe = false;
-                ytdlp_probe_cancel(&app->probe);
-                st->mode = MODE_DOWNLOADS;
-                update_title(app);
-                app->dirty = true;
-            } else if (st->mode == MODE_PICKER) {
-                kdown_state_clear_candidates(st);
-                st->mode = MODE_DOWNLOADS;
-                update_title(app);
-                app->dirty = true;
-            } else if (st->mode == MODE_SETTINGS) {
-                st->mode = MODE_DOWNLOADS;
-                update_title(app);
-                app->dirty = true;
-            }
-            break;
-        case HIT_DL_ROW:
-            if (hit.index >= 0 && (size_t)hit.index < st->dl_count) {
-                st->dl_sel = (size_t)hit.index;
-                app->dirty = true;
-            }
-            break;
-        case HIT_SETTINGS_ROW:
-            if (hit.index >= 0 && (size_t)hit.index < kdown_settings_row_count(st)) {
-                st->settings_sel = (size_t)hit.index;
-                activate_settings_row(app, (size_t)hit.index, false);
-            }
-            break;
-        case HIT_SETTINGS_DEL_BTN:
-            if (hit.index >= 0 && (size_t)hit.index < st->settings.ext_rule_count) {
-                delete_settings_ext_rule(app, (size_t)hit.index);
-            }
-            break;
-        case HIT_NONE:
-            if (st->edit_target != EDIT_NONE) {
-                cancel_edit(app);
-            }
-            break;
-    }
+    kbit_ui_mouse_button(&app->ui, x, y, button, pressed);
+    mark_dirty(app);
 }
 
-static void on_scroll(void *user, double delta_y) {
+static void on_pointer_leave(void *user) {
+    kdown_app_t *app = (kdown_app_t *)user;
+    kbit_ui_mouse_leave(&app->ui);
+    mark_dirty(app);
+}
+
+static void on_scroll(void *user, double delta_y, double px, double py) {
+    (void)px;
+    (void)py;
     kdown_app_t *app = (kdown_app_t *)user;
     kdown_state_t *st = &app->st;
     int step = delta_y > 0.0 ? 1 : (delta_y < 0.0 ? -1 : 0);
@@ -1230,41 +1164,25 @@ static void on_scroll(void *user, double delta_y) {
 
     if (st->mode == MODE_PICKER && st->cand_count > 0) {
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER);
-        size_t max_scroll = st->cand_count > (size_t)vis
-                            ? st->cand_count - (size_t)vis : 0;
-        if (step > 0 && st->cand_scroll < max_scroll) {
-            st->cand_scroll++;
-            app->dirty = true;
-        } else if (step < 0 && st->cand_scroll > 0) {
-            st->cand_scroll--;
-            app->dirty = true;
-        }
+        size_t max_scroll = st->cand_count > (size_t)vis ? st->cand_count - (size_t)vis : 0;
+        if (step > 0 && st->cand_scroll < max_scroll) { st->cand_scroll++; mark_dirty(app); }
+        else if (step < 0 && st->cand_scroll > 0)     { st->cand_scroll--; mark_dirty(app); }
     } else if (st->mode == MODE_DOWNLOADS && st->dl_count > 0) {
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS);
-        size_t max_scroll = st->dl_count > (size_t)vis
-                            ? st->dl_count - (size_t)vis : 0;
-        if (step > 0 && st->dl_scroll < max_scroll) {
-            st->dl_scroll++;
-            app->dirty = true;
-        } else if (step < 0 && st->dl_scroll > 0) {
-            st->dl_scroll--;
-            app->dirty = true;
-        }
+        size_t max_scroll = st->dl_count > (size_t)vis ? st->dl_count - (size_t)vis : 0;
+        if (step > 0 && st->dl_scroll < max_scroll) { st->dl_scroll++; mark_dirty(app); }
+        else if (step < 0 && st->dl_scroll > 0)     { st->dl_scroll--; mark_dirty(app); }
     } else if (st->mode == MODE_SETTINGS) {
         size_t total = kdown_settings_row_count(st);
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS);
         size_t max_scroll = total > (size_t)vis ? total - (size_t)vis : 0;
-        if (step > 0 && st->settings_scroll < max_scroll) {
-            st->settings_scroll++;
-            app->dirty = true;
-        } else if (step < 0 && st->settings_scroll > 0) {
-            st->settings_scroll--;
-            app->dirty = true;
-        }
+        if (step > 0 && st->settings_scroll < max_scroll) { st->settings_scroll++; mark_dirty(app); }
+        else if (step < 0 && st->settings_scroll > 0)     { st->settings_scroll--; mark_dirty(app); }
     }
 }
 
-static void on_resize(void *user, int pw, int ph, int ui_scale) {
+static void on_resize(void *user, int pw, int ph, int scale_120, int ui_scale) {
+    (void)scale_120;
     kdown_app_t *app = (kdown_app_t *)user;
     app->pw = pw;
     app->ph = ph;
@@ -1276,7 +1194,7 @@ static void on_resize(void *user, int pw, int ph, int ui_scale) {
     clamp_scroll(kdown_settings_row_count(&app->st), app->st.settings_sel,
                  &app->st.settings_scroll,
                  ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS));
-    app->dirty = true;
+    mark_dirty(app);
 }
 
 static void on_drop(void *user, const char *data, size_t len) {
@@ -1289,8 +1207,10 @@ static void on_drop(void *user, const char *data, size_t len) {
 
 static void on_close(void *user) {
     kdown_app_t *app = (kdown_app_t *)user;
-    app->quit = true;
+    kbit_loop_quit(&app->loop);
 }
+
+/* ---- Watched Event-Loop File Descriptor Callbacks ---- */
 
 static void on_ipc_line(const char *line, void *user) {
     kdown_app_t *app = (kdown_app_t *)user;
@@ -1299,31 +1219,161 @@ static void on_ipc_line(const char *line, void *user) {
     if (!ipc_parse_line(line, &is_raise, &msg)) return;
 
     if (is_raise) {
-        app->dirty = true;
+        mark_dirty(app);
         return;
     }
 
     const char *media_ptrs[KDOWN_MAX_EXTRA_MEDIA];
-    for (size_t i = 0; i < msg.media_count; i++) {
-        media_ptrs[i] = msg.media[i];
-    }
+    for (size_t i = 0; i < msg.media_count; i++) media_ptrs[i] = msg.media[i];
     handle_incoming_url(app, msg.url, msg.title, msg.filename, msg.kind,
                         media_ptrs, msg.media_count);
 }
 
-static void redraw(kdown_app_t *app) {
-    int pw = 0, ph = 0, stride = 0, scale = 1;
-    uint32_t *px = wl_begin_frame(app->wl, &pw, &ph, &stride, &scale);
-    if (!px) {
-        app->dirty = false;
-        return;
+static void on_ipc_listen_fd(int fd, short revents, void *user) {
+    (void)fd;
+    (void)revents;
+    kdown_app_t *app = (kdown_app_t *)user;
+    ipc_server_accept(&app->ipc);
+    sync_loop_fds(app);
+}
+
+static void on_ipc_client_fd(int fd, short revents, void *user) {
+    (void)revents;
+    kdown_app_t *app = (kdown_app_t *)user;
+    for (int i = 0; i < IPC_MAX_CLIENTS; i++) {
+        if (app->ipc.clients[i].fd == fd) {
+            ipc_server_read_client(&app->ipc, i, on_ipc_line, app);
+            sync_loop_fds(app);
+            return;
+        }
     }
-    app->pw = pw;
-    app->ph = ph;
-    app->ui_scale = scale > 0 ? scale : 1;
-    ui_render(px, pw, ph, stride, app->ui_scale, &app->st);
-    wl_end_frame(app->wl);
-    app->dirty = false;
+}
+
+static void on_picker_fd(int fd, short revents, void *user) {
+    (void)revents;
+    kdown_app_t *app = (kdown_app_t *)user;
+    if (app->picker.pipe_fd != fd) return;
+    char chosen[KDOWN_MAX_PATH];
+    if (kbit_picker_poll(&app->picker, chosen, sizeof(chosen))) {
+        picker_target_t pt = app->picker_target;
+        int pidx = app->picker_index;
+        app->picker_target = PICK_NONE;
+        app->picker_index = 0;
+        sync_loop_fds(app);
+        if (chosen[0]) {
+            apply_folder_choice(app, pt, pidx, chosen);
+        } else {
+            app->st.new_ext_pending[0] = '\0';
+            set_status(app, NULL, 0);
+        }
+    }
+}
+
+static void on_probe_fd(int fd, short revents, void *user) {
+    (void)revents;
+    kdown_app_t *app = (kdown_app_t *)user;
+    if (!app->probe.active || app->probe.pipe_fd != fd) return;
+    bool finished = false;
+    if (ytdlp_probe_poll(&app->probe, &app->st, &finished)) {
+        if (finished) {
+            if (app->st.probe_err[0]) set_status(app, app->st.probe_err, 4000);
+            update_title(app);
+            sync_loop_fds(app);
+        }
+        mark_dirty(app);
+    }
+}
+
+static void on_tor_fd(int fd, short revents, void *user) {
+    (void)revents;
+    kdown_app_t *app = (kdown_app_t *)user;
+    if (app->tor.pipe_fd != fd) return;
+    bool just_ready = false;
+    bool exited = false;
+    if (tor_mgr_poll(&app->tor, &just_ready, &exited)) {
+        refresh_privacy_status(app);
+        if (just_ready) {
+            if (app->pending_probe) {
+                app->pending_probe = false;
+                const char *ep[KDOWN_MAX_EXTRA_MEDIA];
+                for (size_t k = 0; k < app->pending_extra_count; k++) ep[k] = app->pending_extra[k];
+                if (!ytdlp_probe_start(&app->probe, &app->st,
+                                       app->pending_url, app->pending_title,
+                                       ep, app->pending_extra_count,
+                                       &app->st.settings.privacy)) {
+                    set_status(app,
+                               app->st.probe_err[0] ? app->st.probe_err : "Failed to start yt-dlp",
+                               4500);
+                }
+            }
+            (void)pump_downloads_if_ready(app);
+            update_title(app);
+        } else if (exited) {
+            if (app->pending_probe) {
+                app->pending_probe = false;
+                app->st.mode = MODE_DOWNLOADS;
+                set_status(app,
+                           app->tor.last_err[0] ? app->tor.last_err
+                                                : "Privacy block: Tor exited before ready",
+                           4500);
+            }
+            (void)pump_downloads_if_ready(app);
+            update_title(app);
+        }
+        sync_loop_fds(app);
+        mark_dirty(app);
+    }
+}
+
+static void on_dl_fd(int fd, short revents, void *user) {
+    (void)revents;
+    kdown_app_t *app = (kdown_app_t *)user;
+    for (size_t i = 0; i < app->st.dl_count; i++) {
+        kdown_dl_t *dl = &app->st.dls[i];
+        if (dl->status == DL_RUNNING && dl->pipe_fd == fd) {
+            kdown_dl_status_t prev = dl->status;
+            if (dl_poll_item(dl)) {
+                mark_dirty(app);
+                if (dl->status != prev) {
+                    (void)pump_downloads_if_ready(app);
+                    update_title(app);
+                    sync_loop_fds(app);
+                }
+            }
+            return;
+        }
+    }
+}
+
+static void on_sigchld(void *user) {
+    (void)user;
+    ytdlp_reap_cancelled(false);
+}
+
+static void sync_loop_fds(kdown_app_t *app) {
+    app->loop.fd_count = 0;
+    if (app->ipc.listen_fd >= 0) {
+        kbit_loop_watch_fd(&app->loop, app->ipc.listen_fd, POLLIN, on_ipc_listen_fd, app);
+    }
+    for (int i = 0; i < IPC_MAX_CLIENTS; i++) {
+        if (app->ipc.clients[i].fd >= 0) {
+            kbit_loop_watch_fd(&app->loop, app->ipc.clients[i].fd, POLLIN, on_ipc_client_fd, app);
+        }
+    }
+    if (app->picker.pipe_fd >= 0) {
+        kbit_loop_watch_fd(&app->loop, app->picker.pipe_fd, POLLIN, on_picker_fd, app);
+    }
+    if (app->probe.active && app->probe.pipe_fd >= 0) {
+        kbit_loop_watch_fd(&app->loop, app->probe.pipe_fd, POLLIN, on_probe_fd, app);
+    }
+    if (app->tor.pipe_fd >= 0) {
+        kbit_loop_watch_fd(&app->loop, app->tor.pipe_fd, POLLIN, on_tor_fd, app);
+    }
+    for (size_t i = 0; i < app->st.dl_count; i++) {
+        if (app->st.dls[i].status == DL_RUNNING && app->st.dls[i].pipe_fd >= 0) {
+            kbit_loop_watch_fd(&app->loop, app->st.dls[i].pipe_fd, POLLIN, on_dl_fd, app);
+        }
+    }
 }
 
 /* ---- Firefox Native Messaging Host Mode ---- */
@@ -1426,7 +1476,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* If --add or URL passed and an instance is already running, forward via IPC */
     char sock_path[KDOWN_MAX_PATH];
     if (ipc_socket_path(sock_path, sizeof(sock_path))) {
         if (cli_url && ytdlp_is_valid_url(cli_url)) {
@@ -1437,12 +1486,8 @@ int main(int argc, char **argv) {
             char cmd[IPC_CLIENT_BUF_SIZE];
             size_t clen = 0;
             if (ipc_format_add_cmd(&m, cmd, sizeof(cmd), &clen)) {
-                if (add_only) {
-                    return ipc_launch_and_send(sock_path, cmd, clen) ? 0 : 1;
-                }
-                if (ipc_send_line(sock_path, cmd, clen)) {
-                    return 0;
-                }
+                if (add_only) return ipc_launch_and_send(sock_path, cmd, clen) ? 0 : 1;
+                if (ipc_send_line(sock_path, cmd, clen)) return 0;
             }
         } else if (add_only) {
             fprintf(stderr, "kdown: invalid URL for --add\n");
@@ -1452,11 +1497,13 @@ int main(int argc, char **argv) {
 
     kdown_app_t app;
     memset(&app, 0, sizeof(app));
+    snprintf(app.win_title, sizeof(app.win_title), "kdown");
     kdown_state_init(&app.st);
     ytdlp_probe_init(&app.probe);
     tor_mgr_init(&app.tor);
-    picker_init(&app.picker);
+    kbit_picker_init(&app.picker);
     ipc_server_reset(&app.ipc);
+    kbit_ui_init(&app.ui);
 
     config_default(&app.cfg);
     if (config_user_path(app.cfg_path, sizeof(app.cfg_path))) {
@@ -1476,9 +1523,7 @@ int main(int argc, char **argv) {
     app.st.max_concurrent = app.cfg.max_concurrent;
     app.st.file_dialog = app.cfg.file_dialog;
     app.has_ffmpeg = ytdlp_has_binary("ffmpeg");
-    refresh_privacy_status(&app);
 
-    /* Single-instance IPC server */
     if (!ipc_server_init(&app.ipc, NULL)) {
         if (sock_path[0] && ipc_send_line(sock_path, "RAISE\n", 6)) {
             kdown_state_free(&app.st);
@@ -1486,7 +1531,16 @@ int main(int argc, char **argv) {
         }
     }
 
-    kdown_wl_cb_t cb = {
+    kbit_wl_config_t wcfg = {
+        .app_id = KDOWN_APP_ID,
+        .title = "kdown",
+        .init_w = KDOWN_DEFAULT_W,
+        .init_h = KDOWN_DEFAULT_H,
+        .enable_dnd = true,
+        .enable_clipboard = true,
+        .subsurface_mode = false,
+    };
+    kbit_wl_callbacks_t wcbs = {
         .on_key = on_key,
         .on_pointer_move = on_pointer_move,
         .on_pointer_button = on_pointer_button,
@@ -1497,7 +1551,7 @@ int main(int argc, char **argv) {
         .on_close = on_close,
     };
 
-    app.wl = wl_create(KDOWN_APP_ID, "kdown", KDOWN_DEFAULT_W, KDOWN_DEFAULT_H, &cb, &app);
+    app.wl = kbit_wl_create(&wcfg, &wcbs, &app);
     if (!app.wl) {
         fprintf(stderr, "kdown: failed to connect to Wayland display\n");
         ipc_server_close(&app.ipc);
@@ -1505,264 +1559,29 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    wl_get_size(app.wl, &app.pw, &app.ph, &app.ui_scale);
-    app.dirty = true;
-    install_signal_handlers();
+    int scale_120 = 120;
+    kbit_wl_get_size(app.wl, &app.pw, &app.ph, &scale_120, &app.ui_scale);
+    kbit_loop_init(&app.loop, app.wl);
+    kbit_loop_set_ui(&app.loop, &app.ui, draw_kdown_ui, &app);
+    kbit_loop_set_sigchld(&app.loop, on_sigchld, &app);
+
+    refresh_privacy_status(&app);
     sync_tor_manager(&app);
+    sync_loop_fds(&app);
 
     if (cli_url && *cli_url) {
         handle_incoming_url(&app, cli_url, NULL, NULL, cli_kind, NULL, 0);
     }
 
-    /* Main single-threaded poll() loop (0.0% idle CPU) */
-    while (!app.quit && !g_stop_requested) {
-        if (g_sigchld_received) {
-            g_sigchld_received = 0;
-            ytdlp_reap_cancelled(false);
-        }
+    kbit_loop_run(&app.loop);
 
-        int64_t now = now_mono_ms();
-        if (app.st.status_msg[0] && app.st.status_until_ms > 0 && now >= app.st.status_until_ms) {
-            app.st.status_msg[0] = '\0';
-            app.st.status_until_ms = 0;
-            app.dirty = true;
-        }
-
-        if (app.dirty && wl_can_draw(app.wl)) {
-            redraw(&app);
-        }
-
-        if (g_stop_requested) break;
-        if (!wl_prepare_read(app.wl)) break;
-        if (g_stop_requested || (app.dirty && wl_can_draw(app.wl))) {
-            wl_finish_read(app.wl, false);
-            continue;
-        }
-
-        enum { MAX_PFDS = 5 + IPC_MAX_CLIENTS + KDOWN_MAX_DOWNLOADS };
-        struct pollfd pfds[MAX_PFDS];
-        int pfd_kind[MAX_PFDS]; /* 0=wl, 1=ipc_listen, 2=ipc_client, 3=picker, 4=probe, 5=dl, 6=tor */
-        int pfd_idx[MAX_PFDS];
-        nfds_t nfds = 0;
-
-        pfds[nfds].fd = wl_fd(app.wl);
-        pfds[nfds].events = POLLIN | (wl_needs_flush(app.wl) ? POLLOUT : 0);
-        pfds[nfds].revents = 0;
-        pfd_kind[nfds] = 0;
-        pfd_idx[nfds] = 0;
-        nfds++;
-
-        if (app.ipc.listen_fd >= 0) {
-            pfds[nfds].fd = app.ipc.listen_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            pfd_kind[nfds] = 1;
-            pfd_idx[nfds] = 0;
-            nfds++;
-        }
-        for (int i = 0; i < IPC_MAX_CLIENTS; i++) {
-            if (app.ipc.clients[i].fd >= 0) {
-                pfds[nfds].fd = app.ipc.clients[i].fd;
-                pfds[nfds].events = POLLIN;
-                pfds[nfds].revents = 0;
-                pfd_kind[nfds] = 2;
-                pfd_idx[nfds] = i;
-                nfds++;
-            }
-        }
-        if (app.picker.pipe_fd >= 0) {
-            pfds[nfds].fd = app.picker.pipe_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            pfd_kind[nfds] = 3;
-            pfd_idx[nfds] = 0;
-            nfds++;
-        }
-        if (app.probe.active && app.probe.pipe_fd >= 0) {
-            pfds[nfds].fd = app.probe.pipe_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            pfd_kind[nfds] = 4;
-            pfd_idx[nfds] = 0;
-            nfds++;
-        }
-        if (app.tor.pipe_fd >= 0) {
-            pfds[nfds].fd = app.tor.pipe_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            pfd_kind[nfds] = 6;
-            pfd_idx[nfds] = 0;
-            nfds++;
-        }
-        for (size_t i = 0; i < app.st.dl_count && nfds < MAX_PFDS; i++) {
-            if (app.st.dls[i].status == DL_RUNNING && app.st.dls[i].pipe_fd >= 0) {
-                pfds[nfds].fd = app.st.dls[i].pipe_fd;
-                pfds[nfds].events = POLLIN;
-                pfds[nfds].revents = 0;
-                pfd_kind[nfds] = 5;
-                pfd_idx[nfds] = (int)i;
-                nfds++;
-            }
-        }
-
-        int timeout = -1;
-        now = now_mono_ms();
-        int64_t rep_ms = wl_repeat_next_ms(app.wl);
-        if (rep_ms >= 0) {
-            timeout = min_timeout(timeout, rep_ms, now);
-        }
-        if (app.st.status_msg[0] && app.st.status_until_ms > 0) {
-            timeout = min_timeout(timeout, app.st.status_until_ms, now);
-        }
-
-        int pr = poll(pfds, nfds, timeout);
-        if (pr < 0) {
-            wl_finish_read(app.wl, false);
-            if (errno == EINTR) {
-                if (g_sigchld_received) {
-                    g_sigchld_received = 0;
-                    ytdlp_reap_cancelled(false);
-                }
-                continue;
-            }
-            break;
-        }
-
-        if (pr > 0 && (pfds[0].revents & POLLOUT)) {
-            wl_flush(app.wl);
-        }
-        if (!wl_finish_read(app.wl, pr > 0 && (pfds[0].revents & POLLIN))) {
-            break;
-        }
-        if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP))) {
-            break;
-        }
-
-        now = now_mono_ms();
-        wl_repeat_tick(app.wl, now);
-
-        bool dl_status_changed = false;
-        for (nfds_t i = 1; i < nfds && pr > 0; i++) {
-            if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-            switch (pfd_kind[i]) {
-                case 1:
-                    ipc_server_accept(&app.ipc);
-                    break;
-                case 2:
-                    ipc_server_read_client(&app.ipc, pfd_idx[i], on_ipc_line, &app);
-                    break;
-                case 3: {
-                    char chosen[KDOWN_MAX_PATH];
-                    if (picker_poll(&app.picker, chosen, sizeof(chosen))) {
-                        picker_target_t pt = app.picker_target;
-                        int pidx = app.picker_index;
-                        app.picker_target = PICK_NONE;
-                        app.picker_index = 0;
-                        if (chosen[0]) {
-                            apply_folder_choice(&app, pt, pidx, chosen);
-                        } else {
-                            app.st.new_ext_pending[0] = '\0';
-                            kdown_state_set_status(&app.st, NULL, 0, 0);
-                            app.dirty = true;
-                        }
-                    }
-                    break;
-                }
-                case 4: {
-                    bool finished = false;
-                    if (ytdlp_probe_poll(&app.probe, &app.st, &finished)) {
-                        if (finished) {
-                            if (app.st.probe_err[0]) {
-                                kdown_state_set_status(&app.st, app.st.probe_err,
-                                                       now_mono_ms(), 4000);
-                            }
-                            update_title(&app);
-                        }
-                        app.dirty = true;
-                    }
-                    break;
-                }
-                case 5: {
-                    size_t idx = (size_t)pfd_idx[i];
-                    if (idx < app.st.dl_count &&
-                        app.st.dls[idx].status == DL_RUNNING &&
-                        app.st.dls[idx].pipe_fd == pfds[i].fd) {
-                        kdown_dl_status_t prev = app.st.dls[idx].status;
-                        if (dl_poll_item(&app.st.dls[idx])) {
-                            app.dirty = true;
-                            if (app.st.dls[idx].status != prev) {
-                                dl_status_changed = true;
-                            }
-                        }
-                    }
-                    break;
-                }
-                case 6: {
-                    bool just_ready = false;
-                    bool exited = false;
-                    if (tor_mgr_poll(&app.tor, &just_ready, &exited)) {
-                        refresh_privacy_status(&app);
-                        if (just_ready) {
-                            if (app.pending_probe) {
-                                app.pending_probe = false;
-                                const char *ep[KDOWN_MAX_EXTRA_MEDIA];
-                                for (size_t k = 0; k < app.pending_extra_count; k++) {
-                                    ep[k] = app.pending_extra[k];
-                                }
-                                if (!ytdlp_probe_start(&app.probe, &app.st,
-                                                       app.pending_url,
-                                                       app.pending_title,
-                                                       ep, app.pending_extra_count,
-                                                       &app.st.settings.privacy)) {
-                                    kdown_state_set_status(
-                                        &app.st,
-                                        app.st.probe_err[0]
-                                            ? app.st.probe_err
-                                            : "Failed to start yt-dlp",
-                                        now_mono_ms(), 4500);
-                                }
-                            }
-                            if (pump_downloads_if_ready(&app) > 0) {
-                                dl_status_changed = true;
-                            }
-                            update_title(&app);
-                        } else if (exited) {
-                            if (app.pending_probe) {
-                                app.pending_probe = false;
-                                app.st.mode = MODE_DOWNLOADS;
-                                kdown_state_set_status(
-                                    &app.st,
-                                    app.tor.last_err[0]
-                                        ? app.tor.last_err
-                                        : "Privacy block: Tor exited before ready",
-                                    now_mono_ms(), 4500);
-                            }
-                            if (pump_downloads_if_ready(&app) > 0) {
-                                dl_status_changed = true;
-                            }
-                            update_title(&app);
-                        }
-                        app.dirty = true;
-                    }
-                    break;
-                }
-            }
-        }
-
-        if (dl_status_changed) {
-            if (pump_downloads_if_ready(&app) > 0) {
-                app.dirty = true;
-            }
-            update_title(&app);
-        }
-    }
-
-    picker_cancel(&app.picker);
+    kbit_loop_free(&app.loop);
+    kbit_picker_cancel(&app.picker);
     ytdlp_probe_cancel(&app.probe);
     kdown_state_free(&app.st);
     tor_mgr_stop(&app.tor);
     ytdlp_reap_cancelled(true);
     ipc_server_close(&app.ipc);
-    wl_destroy(app.wl);
+    kbit_wl_destroy(app.wl);
     return 0;
 }

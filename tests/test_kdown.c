@@ -1,8 +1,8 @@
 #include "config.h"
 #include "dl.h"
 #include "ipc.h"
+#include "kbit.h"
 #include "kdown.h"
-#include "picker.h"
 #include "rules.h"
 #include "tor.h"
 #include "ui.h"
@@ -772,18 +772,18 @@ static void test_ipc_socket_split_writes(void) {
 
 static void test_picker_uri_decode(void) {
     char out[KDOWN_MAX_PATH];
-    assert(picker_decode_uri("file:///home/user/My%20Videos/", out, sizeof(out)));
+    assert(kbit_picker_decode_uri("file:///home/user/My%20Videos/", out, sizeof(out)));
     assert(strcmp(out, "/home/user/My Videos") == 0);
-    assert(picker_decode_uri("file://localhost/tmp/a%2Bb", out, sizeof(out)));
+    assert(kbit_picker_decode_uri("file://localhost/tmp/a%2Bb", out, sizeof(out)));
     assert(strcmp(out, "/tmp/a+b") == 0);
-    assert(picker_decode_uri("/tmp/plain_dir/", out, sizeof(out)));
+    assert(kbit_picker_decode_uri("/tmp/plain_dir/", out, sizeof(out)));
     assert(strcmp(out, "/tmp/plain_dir") == 0);
-    assert(picker_decode_uri("/", out, sizeof(out)));
+    assert(kbit_picker_decode_uri("/", out, sizeof(out)));
     assert(strcmp(out, "/") == 0);
-    assert(!picker_decode_uri("-", out, sizeof(out)));
-    assert(!picker_decode_uri("  -  \n", out, sizeof(out)));
-    assert(!picker_decode_uri("file:///tmp/bad%00nul", out, sizeof(out)));
-    assert(!picker_decode_uri("", out, sizeof(out)));
+    assert(!kbit_picker_decode_uri("-", out, sizeof(out)));
+    assert(!kbit_picker_decode_uri("  -  \n", out, sizeof(out)));
+    assert(!kbit_picker_decode_uri("file:///tmp/bad%00nul", out, sizeof(out)));
+    assert(!kbit_picker_decode_uri("", out, sizeof(out)));
 }
 
 static void test_ui_render_and_hit_test(void) {
@@ -1003,6 +1003,165 @@ static void test_tor_manager_parse_and_lifecycle(void) {
     }
 }
 
+typedef struct {
+    kdown_state_t *st;
+    kdown_hit_t last_hit;
+} kbit_test_ctx_t;
+
+static void draw_for_kbit_test(kbit_ui_t *ui, void *user) {
+    kbit_test_ctx_t *ctx = (kbit_test_ctx_t *)user;
+    kdown_hit_t h = { .kind = HIT_NONE, .index = -1 };
+    ui_draw(ui, ctx->st, &h);
+    if (h.kind != HIT_NONE) {
+        ctx->last_hit = h;
+    }
+}
+
+static void assert_no_lint_issues(const kbit_ui_t *ui) {
+    kbit_lint_issue_t issues[32];
+    int n = kbit_test_lint(ui, issues, 32);
+    if (n > 0) {
+        for (int i = 0; i < n && i < 32; i++) {
+            fprintf(stderr, "LINT[%d] kind=%d a=%s b=%s: %s\n",
+                    i, (int)issues[i].kind, issues[i].id_a, issues[i].id_b, issues[i].detail);
+        }
+    }
+    assert(n == 0);
+}
+
+static void test_kbit_headless_ui_and_lint(void) {
+    kbit_test_t t;
+    assert(kbit_test_init(&t, KDOWN_DEFAULT_W, KDOWN_DEFAULT_H, 1));
+
+    kdown_state_t st;
+    kdown_state_init(&st);
+    kdown_state_set_download_dir(&st, "/home/user/Downloads");
+    assert(rules_set_ext_rule(&st.settings, "pdf", "/home/user/Documents/PDF"));
+    assert(rules_set_ext_rule(&st.settings, "iso", "/home/user/Downloads/ISO"));
+    st.privacy_proxy_ok = true;
+
+    kbit_test_ctx_t ctx = { .st = &st, .last_hit = { .kind = HIT_NONE, .index = -1 } };
+
+    /* 1. Empty downloads mode */
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "privacy_badge") != NULL);
+    assert(kbit_test_find(&t, "btn_settings") != NULL);
+    assert(kbit_test_find(&t, "dir_bar") != NULL);
+
+    /* Click privacy badge and settings button by ID */
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "privacy_badge", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_PRIVACY_BADGE);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_settings", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_SETTINGS_BTN);
+
+    /* 2. Populated downloads mode + PNG snapshot check */
+    kdown_dl_t *dl1 = kdown_state_add_download(&st, "https://example.com/v",
+                                               "Sample Video", "/home/user/Videos", QUAL_1080P);
+    dl1->status = DL_RUNNING;
+    dl1->percent = 62.5f;
+    snprintf(dl1->speed_str, sizeof(dl1->speed_str), "4.1MiB/s");
+    snprintf(dl1->eta_str, sizeof(dl1->eta_str), "00:12");
+    kdown_dl_t *dl2 = kdown_state_add_file_download(&st, "https://example.com/arch.iso",
+                                                    "arch.iso", "/home/user/Downloads/ISO",
+                                                    ".iso rule");
+    dl2->status = DL_DONE;
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "dl_row_0") != NULL);
+    assert(kbit_test_find(&t, "dl_row_1") != NULL);
+
+    char json[16384];
+    size_t jlen = kbit_test_tree_json(&t.ui, json, sizeof(json));
+    assert(jlen > 50);
+    assert(strstr(json, "\"privacy_badge\"") != NULL);
+    assert(strstr(json, "\"dl_row_0\"") != NULL);
+
+    char snap_path[128];
+    snprintf(snap_path, sizeof(snap_path), "/tmp/kdown-test-snap-%ld.png", (long)getpid());
+    assert(kbit_png_write(snap_path, t.px, t.w, t.h, t.w));
+    FILE *fp = fopen(snap_path, "rb");
+    assert(fp != NULL);
+    uint8_t magic[8];
+    assert(fread(magic, 1, 8, fp) == 8);
+    fclose(fp);
+    assert(magic[0] == 137 && magic[1] == 'P' && magic[2] == 'N' && magic[3] == 'G');
+    unlink(snap_path);
+
+    /* 3. Probing mode */
+    st.mode = MODE_PROBING;
+    snprintf(st.probe_url, sizeof(st.probe_url), "https://example.com/watch?v=42");
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_cancel", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_CANCEL_BTN);
+
+    /* 4. Media picker mode */
+    st.mode = MODE_PICKER;
+    st.picker_kind = DL_KIND_MEDIA;
+    kdown_candidate_t c = {0};
+    snprintf(c.url, sizeof(c.url), "https://example.com/v1");
+    snprintf(c.title, sizeof(c.title), "Candidate Video");
+    snprintf(c.dest_dir, sizeof(c.dest_dir), "/home/user/Videos");
+    snprintf(c.rule_label, sizeof(c.rule_label), "Video");
+    snprintf(c.duration, sizeof(c.duration), "08:30");
+    c.kind = DL_KIND_MEDIA;
+    c.selected = true;
+    assert(kdown_state_add_candidate(&st, &c));
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "qual_pill_2", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_QUALITY_PILL && ctx.last_hit.index == 2);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_download", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_DOWNLOAD_BTN);
+
+    /* 5. File confirmation picker mode */
+    kdown_state_clear_candidates(&st);
+    st.picker_kind = DL_KIND_FILE;
+    c.kind = DL_KIND_FILE;
+    c.source = CAND_SRC_FILE;
+    snprintf(c.filename, sizeof(c.filename), "report.pdf");
+    snprintf(c.dest_dir, sizeof(c.dest_dir), "/home/user/Documents/PDF");
+    snprintf(c.rule_label, sizeof(c.rule_label), ".pdf rule");
+    assert(kdown_state_add_candidate(&st, &c));
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_picker_dir", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_PICKER_DIR_BTN);
+
+    /* 6. Settings mode (scrolled so extension rules & [x] delete buttons are visible) */
+    st.mode = MODE_SETTINGS;
+    st.settings_sel = SET_ROW_EXT_BASE;
+    st.settings_scroll = SET_ROW_CAT_BASE;
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "set_del_0", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_SETTINGS_DEL_BTN && ctx.last_hit.index == 0);
+
+    /* 7. Settings inline edit mode */
+    st.edit_target = EDIT_SET_NEW_EXT;
+    snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Ext: ");
+    snprintf(st.edit_buf, sizeof(st.edit_buf), ".epub");
+    st.edit_cursor = 5;
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    kdown_state_free(&st);
+    kbit_test_free(&t);
+}
+
 int main(void) {
     printf("Running kdown unit tests:\n");
     RUN_TEST(test_quality_and_enum_helpers);
@@ -1017,6 +1176,7 @@ int main(void) {
     RUN_TEST(test_ipc_socket_split_writes);
     RUN_TEST(test_picker_uri_decode);
     RUN_TEST(test_ui_render_and_hit_test);
+    RUN_TEST(test_kbit_headless_ui_and_lint);
     RUN_TEST(test_cancelled_child_reaper);
     RUN_TEST(test_tor_manager_parse_and_lifecycle);
     printf("All %d unit tests passed.\n", g_pass);
