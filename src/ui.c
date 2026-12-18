@@ -79,7 +79,7 @@ typedef struct {
 } canvas_t;
 
 typedef struct {
-    const char *label;
+    char label[24];
     uint32_t fg;
     uint32_t bg;
     uint32_t bdr;
@@ -165,27 +165,49 @@ static privacy_badge_t compute_privacy_badge(const kdown_state_t *st) {
     kdown_privacy_mode_t mode = st ? st->settings.privacy.mode : PRIV_TOR;
     bool ok = st ? st->privacy_proxy_ok : false;
     bool strict = st ? st->settings.privacy.strict_privacy : true;
+    privacy_badge_t b;
+    memset(&b, 0, sizeof(b));
 
     if (mode == PRIV_TOR) {
         if (ok) {
-            return (privacy_badge_t){ "[TOR]", COL_GREEN, COL_GREEN_BG, COL_GREEN_BDR };
+            snprintf(b.label, sizeof(b.label), "[TOR]");
+            b.fg = COL_GREEN; b.bg = COL_GREEN_BG; b.bdr = COL_GREEN_BDR;
+            return b;
         }
+        if (st && st->tor_starting) {
+            int pct = st->tor_bootstrap_pct;
+            if (pct < 0) pct = 0;
+            if (pct > 99) pct = 99;
+            snprintf(b.label, sizeof(b.label), "[TOR %d%%]", pct);
+            b.fg = COL_AMBER; b.bg = COL_AMBER_BG; b.bdr = COL_AMBER_BDR;
+            return b;
+        }
+        snprintf(b.label, sizeof(b.label), "[TOR:OFF]");
         if (strict) {
-            return (privacy_badge_t){ "[TOR:OFF]", COL_RED, COL_RED_BG, COL_RED_BDR };
+            b.fg = COL_RED; b.bg = COL_RED_BG; b.bdr = COL_RED_BDR;
+        } else {
+            b.fg = COL_AMBER; b.bg = COL_AMBER_BG; b.bdr = COL_AMBER_BDR;
         }
-        return (privacy_badge_t){ "[TOR:OFF]", COL_AMBER, COL_AMBER_BG, COL_AMBER_BDR };
+        return b;
     }
     if (mode == PRIV_PROXY) {
         bool has_url = st && st->settings.privacy.proxy_url[0] != '\0';
         if (ok && has_url) {
-            return (privacy_badge_t){ "[PROXY]", COL_AMBER, COL_AMBER_BG, COL_AMBER_BDR };
+            snprintf(b.label, sizeof(b.label), "[PROXY]");
+            b.fg = COL_AMBER; b.bg = COL_AMBER_BG; b.bdr = COL_AMBER_BDR;
+            return b;
         }
+        snprintf(b.label, sizeof(b.label), "[PROXY:OFF]");
         if (strict) {
-            return (privacy_badge_t){ "[PROXY:OFF]", COL_RED, COL_RED_BG, COL_RED_BDR };
+            b.fg = COL_RED; b.bg = COL_RED_BG; b.bdr = COL_RED_BDR;
+        } else {
+            b.fg = COL_AMBER; b.bg = COL_AMBER_BG; b.bdr = COL_AMBER_BDR;
         }
-        return (privacy_badge_t){ "[PROXY:OFF]", COL_AMBER, COL_AMBER_BG, COL_AMBER_BDR };
+        return b;
     }
-    return (privacy_badge_t){ "[DOH]", COL_AMBER, COL_AMBER_BG, COL_AMBER_BDR };
+    snprintf(b.label, sizeof(b.label), "[DOH]");
+    b.fg = COL_AMBER; b.bg = COL_AMBER_BG; b.bdr = COL_AMBER_BDR;
+    return b;
 }
 
 static void fill_rect(const canvas_t *c, int x, int y, int w, int h, uint32_t rgb) {
@@ -841,8 +863,14 @@ static void render_downloads(const canvas_t *c, const ui_layout_t *L,
             status_col = COL_TEXT_DIM;
             fill_col = COL_PROG_CANCEL;
         } else if (dl->status == DL_QUEUED) {
-            snprintf(status_buf, sizeof(status_buf), "Queued");
-            status_col = COL_TEXT_SEC;
+            if (st->settings.privacy.mode == PRIV_TOR && st->tor_starting) {
+                snprintf(status_buf, sizeof(status_buf), "Starting Tor (%d%%)",
+                         st->tor_bootstrap_pct);
+                status_col = COL_AMBER;
+            } else {
+                snprintf(status_buf, sizeof(status_buf), "Queued");
+                status_col = COL_TEXT_SEC;
+            }
             fill_col = COL_PROG_QUEUE;
         } else {
             if (dl->speed_str[0] && dl->eta_str[0]) {
@@ -947,7 +975,13 @@ static void render_probing(const canvas_t *c, const ui_layout_t *L,
     int max_w = c->w - 4 * L->pad_x;
     if (max_w < 0) max_w = c->w;
 
-    draw_text_centered(c, mid_y - 44 * sc, max_w, "Fetching videos...", COL_TEXT_PRI);
+    if (st->tor_starting && !st->probe_err[0]) {
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "Starting Tor (%d%%)...", st->tor_bootstrap_pct);
+        draw_text_centered(c, mid_y - 44 * sc, max_w, hdr, COL_AMBER);
+    } else {
+        draw_text_centered(c, mid_y - 44 * sc, max_w, "Fetching videos...", COL_TEXT_PRI);
+    }
 
     if (st->probe_url[0]) {
         draw_text_centered(c, mid_y - 16 * sc, max_w, st->probe_url, COL_TEXT_SEC);

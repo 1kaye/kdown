@@ -4,6 +4,7 @@
 #include "kdown.h"
 #include "picker.h"
 #include "rules.h"
+#include "tor.h"
 #include "ui.h"
 #include "ytdlp.h"
 
@@ -906,6 +907,102 @@ static void test_cancelled_child_reaper(void) {
     assert(waitpid(pid, NULL, WNOHANG) < 0);
 }
 
+static void test_tor_manager_parse_and_lifecycle(void) {
+    assert(tor_mgr_is_loopback_host("127.0.0.1"));
+    assert(tor_mgr_is_loopback_host("localhost"));
+    assert(tor_mgr_is_loopback_host("LOCALHOST"));
+    assert(tor_mgr_is_loopback_host("::1"));
+    assert(!tor_mgr_is_loopback_host("192.168.1.10"));
+    assert(!tor_mgr_is_loopback_host("example.com"));
+    assert(!tor_mgr_is_loopback_host(""));
+    assert(!tor_mgr_is_loopback_host(NULL));
+
+    int pct = -1;
+    bool ready = false;
+    char err[128] = {0};
+
+    assert(tor_mgr_parse_line(
+        "Dec 18 14:48:33.000 [notice] Bootstrapped 45% (requesting_descriptors): Asking",
+        &pct, &ready, err, sizeof(err)));
+    assert(pct == 45 && !ready);
+
+    assert(tor_mgr_parse_line(
+        "Dec 18 14:48:35.000 [notice] Bootstrapped 100% (done): Done",
+        &pct, &ready, err, sizeof(err)));
+    assert(pct == 100 && ready);
+
+    assert(tor_mgr_parse_line(
+        "Dec 18 14:48:35.000 [err] Binding failed: Address already in use",
+        &pct, &ready, err, sizeof(err)));
+    assert(strcmp(err, "Binding failed: Address already in use") == 0);
+
+    assert(!tor_mgr_parse_line(
+        "Dec 18 14:48:33.000 [notice] Opened Socks listener connection",
+        &pct, &ready, err, sizeof(err)));
+
+    /* Live spawn + mode-switch clean termination check */
+    if (ytdlp_has_binary("tor")) {
+        char tmpdir[] = "/tmp/kdown-tor-unit-XXXXXX";
+        assert(mkdtemp(tmpdir) != NULL);
+
+        const char *old_xdg = getenv("XDG_CACHE_HOME");
+        char saved_xdg[KDOWN_MAX_PATH] = {0};
+        if (old_xdg) snprintf(saved_xdg, sizeof(saved_xdg), "%s", old_xdg);
+        assert(setenv("XDG_CACHE_HOME", tmpdir, 1) == 0);
+
+        kdown_tor_t tor;
+        tor_mgr_init(&tor);
+
+        kdown_privacy_t priv;
+        memset(&priv, 0, sizeof(priv));
+        priv.mode = PRIV_TOR;
+        snprintf(priv.tor_proxy, sizeof(priv.tor_proxy), "socks5h://127.0.0.1:19155");
+        priv.https_only = true;
+        priv.strict_privacy = true;
+
+        assert(tor_mgr_sync(&tor, &priv));
+        assert(tor.pid > 0);
+        assert(tor.pipe_fd >= 0);
+        assert(tor_mgr_is_starting(&tor));
+        pid_t child_pid = tor.pid;
+        assert(kill(child_pid, 0) == 0);
+
+        /* Switching away from Tor mode must immediately stop and reap the child */
+        priv.mode = PRIV_DOH;
+        assert(!tor_mgr_sync(&tor, &priv));
+        assert(tor.pid == 0);
+        assert(tor.pipe_fd < 0);
+        assert(kill(child_pid, 0) != 0);
+
+        if (old_xdg) {
+            setenv("XDG_CACHE_HOME", saved_xdg, 1);
+        } else {
+            unsetenv("XDG_CACHE_HOME");
+        }
+
+        /* Best-effort cleanup of temp cache dir */
+        char cmd[KDOWN_MAX_PATH + 32];
+        snprintf(cmd, sizeof(cmd), "%s/kdown/tor", tmpdir);
+        /* Remove files inside tmpdir safely using simple unlink/rmdir or system */
+        char sub[KDOWN_MAX_PATH + 32];
+        snprintf(sub, sizeof(sub), "%s/kdown", tmpdir);
+        DIR *d = opendir(cmd);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+                char f[KDOWN_MAX_PATH + 320];
+                snprintf(f, sizeof(f), "%s/%s", cmd, ent->d_name);
+                unlink(f);
+            }
+            closedir(d);
+        }
+        rmdir(cmd);
+        rmdir(sub);
+        rmdir(tmpdir);
+    }
+}
+
 int main(void) {
     printf("Running kdown unit tests:\n");
     RUN_TEST(test_quality_and_enum_helpers);
@@ -921,6 +1018,7 @@ int main(void) {
     RUN_TEST(test_picker_uri_decode);
     RUN_TEST(test_ui_render_and_hit_test);
     RUN_TEST(test_cancelled_child_reaper);
+    RUN_TEST(test_tor_manager_parse_and_lifecycle);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

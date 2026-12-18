@@ -4,6 +4,7 @@
 #include "kdown.h"
 #include "picker.h"
 #include "rules.h"
+#include "tor.h"
 #include "ui.h"
 #include "wl.h"
 #include "ytdlp.h"
@@ -68,9 +69,18 @@ typedef struct {
     char cfg_path[KDOWN_MAX_PATH];
     ipc_server_t ipc;
     ytdlp_probe_t probe;
+    kdown_tor_t tor;
     kdown_picker_t picker;
     picker_target_t picker_target;
     int picker_index;
+
+    /* Deferred media probe while on-demand Tor is bootstrapping */
+    bool pending_probe;
+    char pending_url[KDOWN_MAX_URL];
+    char pending_title[KDOWN_MAX_TITLE];
+    char pending_extra[KDOWN_MAX_EXTRA_MEDIA][KDOWN_MAX_URL];
+    size_t pending_extra_count;
+
     bool has_ffmpeg;
     bool dirty;
     bool quit;
@@ -94,12 +104,44 @@ static int min_timeout(int cur, int64_t target_ms, int64_t now_ms) {
 
 static void refresh_privacy_status(kdown_app_t *app) {
     if (!app) return;
-    bool ok = dl_privacy_check_proxy(&app->st.settings.privacy, 150);
+    bool starting = false;
+    int pct = 0;
+    bool ok = false;
+
+    if (app->st.settings.privacy.mode == PRIV_TOR && app->tor.pid > 0) {
+        starting = tor_mgr_is_starting(&app->tor);
+        pct = app->tor.bootstrap_pct;
+        ok = tor_mgr_is_ready(&app->tor);
+    } else {
+        ok = dl_privacy_check_proxy(&app->st.settings.privacy, 150);
+        if (app->st.settings.privacy.mode == PRIV_TOR && ok) {
+            pct = 100;
+        }
+    }
+
     app->st.privacy_checked_ms = now_mono_ms();
-    if (ok != app->st.privacy_proxy_ok) {
+    if (ok != app->st.privacy_proxy_ok ||
+        starting != app->st.tor_starting ||
+        pct != app->st.tor_bootstrap_pct) {
         app->st.privacy_proxy_ok = ok;
+        app->st.tor_starting = starting;
+        app->st.tor_bootstrap_pct = pct;
         app->dirty = true;
     }
+}
+
+static void sync_tor_manager(kdown_app_t *app) {
+    if (!app) return;
+    tor_mgr_sync(&app->tor, &app->st.settings.privacy);
+    refresh_privacy_status(app);
+}
+
+static int pump_downloads_if_ready(kdown_app_t *app) {
+    if (!app) return 0;
+    if (app->st.settings.privacy.mode == PRIV_TOR && tor_mgr_is_starting(&app->tor)) {
+        return 0;
+    }
+    return dl_pump_queue(&app->st, app->has_ffmpeg);
 }
 
 static void save_current_config(kdown_app_t *app) {
@@ -178,7 +220,11 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
         return;
     }
 
-    refresh_privacy_status(app);
+    if (app->st.settings.privacy.mode == PRIV_TOR) {
+        sync_tor_manager(app);
+    } else {
+        refresh_privacy_status(app);
+    }
 
     if (app->st.settings.privacy.https_only && !dl_is_https_url(url)) {
         kdown_state_set_status(&app->st, "Privacy block: HTTPS-only rejects http://",
@@ -189,6 +235,7 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
 
     kdown_dl_kind_t kind = rules_detect_kind(&app->st.settings, url, filename, kind_hint);
     if (kind == DL_KIND_FILE) {
+        app->pending_probe = false;
         ytdlp_probe_cancel(&app->probe);
         kdown_state_clear_candidates(&app->st);
         app->st.probe_err[0] = '\0';
@@ -224,6 +271,34 @@ static void handle_incoming_url(kdown_app_t *app, const char *url,
         return;
     }
 
+    /* If managed Tor is still bootstrapping, hold the probe cleanly until 100% */
+    if (app->st.settings.privacy.mode == PRIV_TOR && tor_mgr_is_starting(&app->tor)) {
+        ytdlp_probe_cancel(&app->probe);
+        kdown_state_clear_candidates(&app->st);
+        app->pending_probe = true;
+        snprintf(app->pending_url, sizeof(app->pending_url), "%s", url);
+        snprintf(app->pending_title, sizeof(app->pending_title), "%s", title ? title : "");
+        app->pending_extra_count = 0;
+        if (extra && extra_count > 0) {
+            size_t n = extra_count > KDOWN_MAX_EXTRA_MEDIA ? KDOWN_MAX_EXTRA_MEDIA : extra_count;
+            for (size_t i = 0; i < n; i++) {
+                if (extra[i] && extra[i][0]) {
+                    snprintf(app->pending_extra[app->pending_extra_count++],
+                             KDOWN_MAX_URL, "%s", extra[i]);
+                }
+            }
+        }
+        snprintf(app->st.probe_url, sizeof(app->st.probe_url), "%s", url);
+        snprintf(app->st.probe_title, sizeof(app->st.probe_title), "%s", title ? title : "");
+        app->st.probe_err[0] = '\0';
+        app->st.mode = MODE_PROBING;
+        kdown_state_set_status(&app->st, NULL, 0, 0);
+        update_title(app);
+        app->dirty = true;
+        return;
+    }
+
+    app->pending_probe = false;
     if (!ytdlp_probe_start(&app->probe, &app->st, url, title, extra, extra_count,
                            &app->st.settings.privacy)) {
         kdown_state_set_status(&app->st,
@@ -511,8 +586,12 @@ static void start_selected_downloads(kdown_app_t *app) {
                      ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS));
     }
 
-    refresh_privacy_status(app);
-    dl_pump_queue(st, app->has_ffmpeg);
+    if (st->settings.privacy.mode == PRIV_TOR) {
+        sync_tor_manager(app);
+    } else {
+        refresh_privacy_status(app);
+    }
+    pump_downloads_if_ready(app);
     if (added > 0) {
         char msg[80];
         if (was_file) {
@@ -536,6 +615,7 @@ static void toggle_settings_mode(kdown_app_t *app) {
         st->mode = MODE_DOWNLOADS;
     } else {
         if (st->mode == MODE_PROBING) {
+            app->pending_probe = false;
             ytdlp_probe_cancel(&app->probe);
         }
         st->mode = MODE_SETTINGS;
@@ -558,7 +638,7 @@ static void activate_settings_row(kdown_app_t *app, size_t row, bool force_inlin
         st->settings.privacy.mode =
             (kdown_privacy_mode_t)((st->settings.privacy.mode + 1) % PRIV_COUNT);
         save_current_config(app);
-        refresh_privacy_status(app);
+        sync_tor_manager(app);
         app->dirty = true;
     } else if (row == SET_ROW_PRIV_STRICT) {
         st->settings.privacy.strict_privacy = !st->settings.privacy.strict_privacy;
@@ -774,7 +854,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                 st->settings.privacy.mode =
                     (kdown_privacy_mode_t)((st->settings.privacy.mode + PRIV_COUNT - 1) % PRIV_COUNT);
                 save_current_config(app);
-                refresh_privacy_status(app);
+                sync_tor_manager(app);
                 app->dirty = true;
             }
             return;
@@ -784,7 +864,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                 st->settings.privacy.mode =
                     (kdown_privacy_mode_t)((st->settings.privacy.mode + 1) % PRIV_COUNT);
                 save_current_config(app);
-                refresh_privacy_status(app);
+                sync_tor_manager(app);
                 app->dirty = true;
             }
             return;
@@ -813,6 +893,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
 
     if (st->mode == MODE_PROBING) {
         if (sym == XKB_KEY_Escape) {
+            app->pending_probe = false;
             ytdlp_probe_cancel(&app->probe);
             st->mode = MODE_DOWNLOADS;
             kdown_state_set_status(st, "Cancelled fetch", now_mono_ms(), 2000);
@@ -929,7 +1010,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
             kdown_dl_t *dl = &st->dls[st->dl_sel];
             if (dl->status == DL_RUNNING || dl->status == DL_QUEUED) {
                 dl_cancel_item(dl);
-                dl_pump_queue(st, app->has_ffmpeg);
+                pump_downloads_if_ready(app);
                 kdown_state_set_status(st, "Cancelled & cleaned temporary files",
                                        now_mono_ms(), 2500);
                 update_title(app);
@@ -944,7 +1025,7 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
         if (st->dl_sel < st->dl_count) {
             kdown_state_remove_download(st, st->dl_sel);
             clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
-            dl_pump_queue(st, app->has_ffmpeg);
+            pump_downloads_if_ready(app);
             update_title(app);
             app->dirty = true;
         }
@@ -955,8 +1036,12 @@ static void on_key(void *user, uint32_t sym, uint32_t mods, const char *utf8) {
                 dl->status = DL_QUEUED;
                 dl->percent = 0.0f;
                 dl->err_msg[0] = '\0';
-                refresh_privacy_status(app);
-                dl_pump_queue(st, app->has_ffmpeg);
+                if (st->settings.privacy.mode == PRIV_TOR) {
+                    sync_tor_manager(app);
+                } else {
+                    refresh_privacy_status(app);
+                }
+                pump_downloads_if_ready(app);
                 update_title(app);
                 app->dirty = true;
             }
@@ -1096,6 +1181,7 @@ static void on_pointer_button(void *user, int x, int y, uint32_t button, bool pr
             break;
         case HIT_CANCEL_BTN:
             if (st->mode == MODE_PROBING) {
+                app->pending_probe = false;
                 ytdlp_probe_cancel(&app->probe);
                 st->mode = MODE_DOWNLOADS;
                 update_title(app);
@@ -1368,6 +1454,7 @@ int main(int argc, char **argv) {
     memset(&app, 0, sizeof(app));
     kdown_state_init(&app.st);
     ytdlp_probe_init(&app.probe);
+    tor_mgr_init(&app.tor);
     picker_init(&app.picker);
     ipc_server_reset(&app.ipc);
 
@@ -1421,6 +1508,7 @@ int main(int argc, char **argv) {
     wl_get_size(app.wl, &app.pw, &app.ph, &app.ui_scale);
     app.dirty = true;
     install_signal_handlers();
+    sync_tor_manager(&app);
 
     if (cli_url && *cli_url) {
         handle_incoming_url(&app, cli_url, NULL, NULL, cli_kind, NULL, 0);
@@ -1451,9 +1539,9 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        enum { MAX_PFDS = 4 + IPC_MAX_CLIENTS + KDOWN_MAX_DOWNLOADS };
+        enum { MAX_PFDS = 5 + IPC_MAX_CLIENTS + KDOWN_MAX_DOWNLOADS };
         struct pollfd pfds[MAX_PFDS];
-        int pfd_kind[MAX_PFDS]; /* 0=wl, 1=ipc_listen, 2=ipc_client, 3=picker, 4=probe, 5=dl */
+        int pfd_kind[MAX_PFDS]; /* 0=wl, 1=ipc_listen, 2=ipc_client, 3=picker, 4=probe, 5=dl, 6=tor */
         int pfd_idx[MAX_PFDS];
         nfds_t nfds = 0;
 
@@ -1495,6 +1583,14 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             pfd_kind[nfds] = 4;
+            pfd_idx[nfds] = 0;
+            nfds++;
+        }
+        if (app.tor.pipe_fd >= 0) {
+            pfds[nfds].fd = app.tor.pipe_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            pfd_kind[nfds] = 6;
             pfd_idx[nfds] = 0;
             nfds++;
         }
@@ -1601,11 +1697,60 @@ int main(int argc, char **argv) {
                     }
                     break;
                 }
+                case 6: {
+                    bool just_ready = false;
+                    bool exited = false;
+                    if (tor_mgr_poll(&app.tor, &just_ready, &exited)) {
+                        refresh_privacy_status(&app);
+                        if (just_ready) {
+                            if (app.pending_probe) {
+                                app.pending_probe = false;
+                                const char *ep[KDOWN_MAX_EXTRA_MEDIA];
+                                for (size_t k = 0; k < app.pending_extra_count; k++) {
+                                    ep[k] = app.pending_extra[k];
+                                }
+                                if (!ytdlp_probe_start(&app.probe, &app.st,
+                                                       app.pending_url,
+                                                       app.pending_title,
+                                                       ep, app.pending_extra_count,
+                                                       &app.st.settings.privacy)) {
+                                    kdown_state_set_status(
+                                        &app.st,
+                                        app.st.probe_err[0]
+                                            ? app.st.probe_err
+                                            : "Failed to start yt-dlp",
+                                        now_mono_ms(), 4500);
+                                }
+                            }
+                            if (pump_downloads_if_ready(&app) > 0) {
+                                dl_status_changed = true;
+                            }
+                            update_title(&app);
+                        } else if (exited) {
+                            if (app.pending_probe) {
+                                app.pending_probe = false;
+                                app.st.mode = MODE_DOWNLOADS;
+                                kdown_state_set_status(
+                                    &app.st,
+                                    app.tor.last_err[0]
+                                        ? app.tor.last_err
+                                        : "Privacy block: Tor exited before ready",
+                                    now_mono_ms(), 4500);
+                            }
+                            if (pump_downloads_if_ready(&app) > 0) {
+                                dl_status_changed = true;
+                            }
+                            update_title(&app);
+                        }
+                        app.dirty = true;
+                    }
+                    break;
+                }
             }
         }
 
         if (dl_status_changed) {
-            if (dl_pump_queue(&app.st, app.has_ffmpeg) > 0) {
+            if (pump_downloads_if_ready(&app) > 0) {
                 app.dirty = true;
             }
             update_title(&app);
@@ -1615,6 +1760,7 @@ int main(int argc, char **argv) {
     picker_cancel(&app.picker);
     ytdlp_probe_cancel(&app.probe);
     kdown_state_free(&app.st);
+    tor_mgr_stop(&app.tor);
     ytdlp_reap_cancelled(true);
     ipc_server_close(&app.ipc);
     wl_destroy(app.wl);

@@ -22,7 +22,7 @@ No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron, no `libcurl`/`libssl`/`li
   - Direct file downloads write to `<dest>/<file>.kdown.part` and atomically rename on completion (auto-suffixing `(1)`, `(2)`, ... on filename collision). On cancel, error, or shutdown, the subprocess group is terminated, reaped, and the `.kdown.part` file is deleted.
   - `yt-dlp` downloads isolate temporary fragments in `<dest>/.kdown-tmp-<id>/` (`-P temp:` + `-P home:`). On completion, cancel, error, or shutdown, the `.kdown-tmp-<id>/` directory is removed completely.
 - **ISP privacy protection (fail-closed)**:
-  - **Tor mode** (default): routes downloads and DNS remotely through `socks5h://127.0.0.1:9050` (zero DNS leaks to your ISP).
+  - **Tor mode** (default): automatically starts a private on-demand Tor client when `kdown` opens, routes downloads and DNS remotely through `socks5h://127.0.0.1:9050` (zero DNS leaks to your ISP), and terminates Tor cleanly when `kdown` closes or switches away from Tor mode (no background daemon left running).
   - **Custom SOCKS5h/HTTP proxy mode**: routes traffic & DNS through your own proxy (automatically upgrading `socks5://` to `socks5h://`).
   - **DoH + HTTPS-only mode**: direct HTTPS downloads using DNS-over-HTTPS (`--doh-url`, default Quad9).
   - **Fail-closed (`strict_privacy = true`)**: never silently falls back to a direct ISP connection when Tor/proxy is unreachable.
@@ -45,8 +45,9 @@ On Arch Linux:
 
 ```sh
 sudo pacman -S --needed wayland wayland-protocols libxkbcommon curl yt-dlp ffmpeg tor
-sudo systemctl enable --now tor
 ```
+
+`kdown` starts and stops its own private Tor client automatically while open — you do **not** need to enable `tor.service` in the background.
 
 ## Build & Install
 

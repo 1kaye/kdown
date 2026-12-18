@@ -25,7 +25,7 @@ PROTOS := \
 
 PROTO_HDRS := $(PROTOS:.c=.h)
 
-CORE_SRCS  := src/rules.c src/config.c src/dl.c src/ytdlp.c src/ipc.c src/picker.c src/font.c src/ui.c
+CORE_SRCS  := src/rules.c src/config.c src/dl.c src/tor.c src/ytdlp.c src/ipc.c src/picker.c src/font.c src/ui.c
 APP_SRCS   := $(CORE_SRCS) src/wl.c src/main.c
 OBJ_DIR    := build/obj
 APP_OBJS   := $(APP_SRCS:%.c=$(OBJ_DIR)/%.o) $(PROTOS:%.c=$(OBJ_DIR)/%.o)

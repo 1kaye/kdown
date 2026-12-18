@@ -192,6 +192,8 @@ typedef struct {
     size_t settings_scroll;
     char new_ext_pending[KDOWN_MAX_EXT];
     bool privacy_proxy_ok;
+    bool tor_starting;
+    int tor_bootstrap_pct;
     int64_t privacy_checked_ms;
 
     /* Transient status toast */
