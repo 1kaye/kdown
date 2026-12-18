@@ -4,23 +4,39 @@
   <img src="assets/kdown.svg" width="96" height="96" alt="kdown icon"/>
 </p>
 
-Ultra-lightweight, single-threaded (`Threads=1`), pure-black native Wayland video download manager powered by `yt-dlp`, with a minimal event-driven Firefox extension.
+Ultra-lightweight, single-threaded (`Threads=1`), pure-black native Wayland download manager for both **general files (`curl`)** and **web video/audio (`yt-dlp`)**, with smart folder routing, zero-garbage cancellation, ISP privacy protection, and a lightweight Firefox extension.
 
-No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron — just pure C11, `wayland-client`, `xkbcommon`, and `yt-dlp`.
+No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron, no `libcurl`/`libssl`/`libpthread` linkage — just pure C11, `wayland-client`, `xkbcommon`, `curl`, and `yt-dlp`.
 
 ## Features
 
-- **Minimalist pure-black UI**: Distraction-free monochrome interface inspired by `kimv`, HiDPI/fractional-scale crisp bitmap rendering, 0.0% idle CPU.
-- **Video picker & quality presets**: Send any tab from Firefox (`Super+Alt+D`, `Alt+Shift+D`, or toolbar click), paste a URL (`Ctrl+V`), or drag-and-drop a link. Pick which video(s) to download and choose `[Best] [1080p] [720p] [480p] [Audio]`.
-- **Live progress bars**: Non-blocking `yt-dlp` download queue with real-time percentage, speed, ETA, size, cancel, and retry.
-- **Configurable download folder**: Click `Dir: ...` or press `d` to pick a folder via the native XDG Desktop Portal (`OpenFile` directory chooser, with `zenity`/`kdialog`/`yad` and inline path-edit fallback). Saved automatically to `~/.config/kdown/config.toml`.
-- **Lightweight Firefox extension**: Zero idle CPU/RAM, event-driven background script + Native Messaging bridge (`kdown --native-msg` / `kdown-native-host`).
+- **Hybrid file + media downloader**:
+  - Direct file downloads via non-blocking `curl` subprocesses (`.pdf`, `.iso`, `.zip`, `.tar.gz`, `.docx`, `.epub`, `.png`, `.AppImage`, `.deb`, `.7z`, `.rar`, `.mp3`, `.flac`, etc., or any link sent with `kind: "file"` / `--file`).
+  - Video & audio downloads via non-blocking `yt-dlp` subprocesses with picker and `[Best] [1080p] [720p] [480p] [Audio]` quality presets.
+  - Automatic fallback: if a `yt-dlp` probe finds no media on a direct link, `kdown` offers it cleanly as a direct file download.
+- **Smart category + custom extension folder routing**:
+  - Built-in category folders (`Documents`, `Video`, `Audio`, `Images`, `Archives`, `Programs`, and fallback `Default`), all editable from the in-app **Rules & Privacy** view (`s`) or `~/.config/kdown/config.toml`.
+  - Custom per-extension overrides (e.g. `.pdf -> ~/Documents/PDF`, `.iso -> ~/Downloads/ISO`, `.tar.gz -> ~/Downloads/Archives/Tarballs`). Longest suffix wins (`.tar.gz` beats `.gz`), and custom `[extensions]` rules always take precedence over `[categories]`.
+  - Destination directories are created automatically (`mkdir -p`) before starting a download, and can be overridden per-download (`d` in the picker/confirm view).
+- **Zero-garbage cleanup on cancel, error, or shutdown**:
+  - Direct file downloads write to `<dest>/<file>.kdown.part` and atomically rename on completion (auto-suffixing `(1)`, `(2)`, ... on filename collision). On cancel, error, or shutdown, the subprocess group is terminated, reaped, and the `.kdown.part` file is deleted.
+  - `yt-dlp` downloads isolate temporary fragments in `<dest>/.kdown-tmp-<id>/` (`-P temp:` + `-P home:`). On completion, cancel, error, or shutdown, the `.kdown-tmp-<id>/` directory is removed completely.
+- **ISP privacy protection (fail-closed)**:
+  - **Tor mode** (default): routes downloads and DNS remotely through `socks5h://127.0.0.1:9050` (zero DNS leaks to your ISP).
+  - **Custom SOCKS5h/HTTP proxy mode**: routes traffic & DNS through your own proxy (automatically upgrading `socks5://` to `socks5h://`).
+  - **DoH + HTTPS-only mode**: direct HTTPS downloads using DNS-over-HTTPS (`--doh-url`, default Quad9).
+  - **Fail-closed (`strict_privacy = true`)**: never silently falls back to a direct ISP connection when Tor/proxy is unreachable.
+  - **HTTPS-only (`https_only = true`)**: blocks plaintext `http://` URLs and HTTP redirects, strips `Referer`, and never reads browser cookies.
+  - Live top-bar privacy badge (`[TOR]` / `[TOR:OFF]` / `[PROXY]` / `[DOH]`).
+- **Minimalist pure-black Wayland UI**: Distraction-free monochrome interface inspired by `kimv`, HiDPI/fractional-scale crisp bitmap rendering, 0.0% idle CPU.
+- **Lightweight Firefox extension**: Event-driven (`persistent: false`), zero idle CPU/RAM, zero cookies/referer sent. Supports `Super+Alt+D` / `Alt+Shift+D` video grab, right-click **"Download with kdown"** on links/media/images, and optional toggleable Firefox download interception.
 
 ## Dependencies
 
 **Runtime:**
-- `wayland`, `libxkbcommon`, `yt-dlp`
-- `ffmpeg` (optional, recommended for merging `bestvideo+bestaudio` streams)
+- `wayland`, `libxkbcommon`, `curl`, `yt-dlp`
+- `tor` (recommended for ISP-private downloads via `socks5h://127.0.0.1:9050`)
+- `ffmpeg` (optional, recommended for merging `yt-dlp` `bestvideo+bestaudio` streams)
 
 **Build:**
 - `gcc` (C11), `make`, `pkg-config`, `wayland-protocols`, `wayland-scanner`
@@ -28,7 +44,8 @@ No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron — just pure C11, `waylan
 On Arch Linux:
 
 ```sh
-sudo pacman -S --needed wayland wayland-protocols libxkbcommon yt-dlp ffmpeg
+sudo pacman -S --needed wayland wayland-protocols libxkbcommon curl yt-dlp ffmpeg tor
+sudo systemctl enable --now tor
 ```
 
 ## Build & Install
@@ -67,21 +84,27 @@ Alternatively, load `extension/manifest.json` manually in Firefox via `about:deb
 |---|---|---|
 | **Firefox** | `Super+Alt+D` | Send active tab & detected page videos to `kdown` |
 | **Firefox** | `Alt+Shift+D` | Native WebExtension fallback shortcut |
-| **Global** | `Ctrl+V` | Paste URL from clipboard & fetch videos |
-| **Global** | `d` / `Ctrl+O` | Change download folder (native folder picker) |
-| **Global** | `Shift+D` | Edit download folder path inline |
-| **Global** | `q` / `Ctrl+Q` | Quit |
-| **Video Picker** | `j` / `k` / `↑` / `↓` | Move selection |
-| **Video Picker** | `Space` / Click | Toggle video selection |
-| **Video Picker** | `a` | Toggle select all / none |
-| **Video Picker** | `1`–`5` / `←` `→` / `Tab` | Choose quality (`Best`, `1080p`, `720p`, `480p`, `Audio`) |
-| **Video Picker** | `Enter` | Start downloading selected video(s) |
-| **Video Picker** | `Esc` | Cancel & return to downloads list |
+| **Firefox** | Right-click link / media | **"Download with kdown"** (or automatic download interception) |
+| **Global** | `Ctrl+V` | Paste URL from clipboard (auto-detects file vs video) |
+| **Global** | `s` | Toggle **Rules & Privacy** settings view |
+| **Global** | `q` / `Ctrl+Q` | Quit (cancels & cleans up active temporary files) |
+| **Downloads** | `d` / `Ctrl+O` | Change default download folder (native folder picker) |
+| **Downloads** | `Shift+D` | Edit default download folder inline |
 | **Downloads** | `j` / `k` / `↑` / `↓` | Select download row |
-| **Downloads** | `c` / `x` | Cancel active download (or remove finished item) |
+| **Downloads** | `c` / `x` | Cancel active download & delete partials (or remove finished item) |
 | **Downloads** | `r` | Retry failed / cancelled download |
 | **Downloads** | `Delete` | Remove download from list |
 | **Downloads** | `Shift+C` | Clear finished / cancelled / failed downloads |
+| **Picker / Confirm** | `d` / `Shift+D` | Override destination folder for this download |
+| **Picker (Video)** | `j` / `k` / `Space` / `a` | Navigate & toggle video selection |
+| **Picker (Video)** | `1`–`5` / `←` `→` / `Tab` | Choose quality (`Best`, `1080p`, `720p`, `480p`, `Audio`) |
+| **Picker / Confirm** | `Enter` / `Esc` | Start download(s) / Cancel |
+| **Rules & Privacy** | `j` / `k` / `↑` / `↓` | Navigate privacy options, category folders, and extension rules |
+| **Rules & Privacy** | `Enter` / `Space` | Toggle/cycle privacy option or pick folder |
+| **Rules & Privacy** | `e` | Inline-edit URL or folder path |
+| **Rules & Privacy** | `a` | Add a new custom extension rule (e.g. `.iso`) |
+| **Rules & Privacy** | `x` / `Delete` | Delete selected custom extension rule |
+| **Rules & Privacy** | `Esc` / `s` | Return to downloads list |
 
 ## Configuration
 
@@ -93,16 +116,39 @@ download_dir = "~/Downloads"
 default_quality = "best"
 max_concurrent = 2
 file_dialog = true
+
+[privacy]
+mode = "tor"
+tor_proxy = "socks5h://127.0.0.1:9050"
+proxy_url = ""
+doh_url = "https://dns.quad9.net/dns-query"
+https_only = true
+strict_privacy = true
+
+[categories]
+documents = "~/Documents"
+video = "~/Videos"
+audio = "~/Music"
+images = "~/Pictures"
+archives = "~/Downloads/Archives"
+programs = "~/Downloads/Programs"
+
+[extensions]
+pdf = "~/Documents/PDF"
+iso = "~/Downloads/ISO"
+"tar.gz" = "~/Downloads/Archives/Tarballs"
 ```
 
 ## CLI Usage
 
 ```sh
-kdown                           # Launch GUI
-kdown "https://..."             # Launch or forward URL to running instance
-kdown --add "https://..."       # Forward URL via IPC (auto-launches GUI if closed)
-kdown -d ~/Videos               # Override download directory for this session
-kdown --native-msg              # Firefox Native Messaging stdio bridge
+kdown                                # Launch GUI
+kdown "https://..."                  # Launch or forward URL (auto-detects file vs video)
+kdown --file "https://..."           # Force direct file download (curl)
+kdown --media "https://..."          # Force media page probe (yt-dlp)
+kdown --add "https://..."            # Forward URL via IPC (auto-launches GUI if closed)
+kdown -d ~/Downloads                 # Override default download directory for this session
+kdown --native-msg                   # Firefox Native Messaging stdio bridge
 ```
 
 ## Testing

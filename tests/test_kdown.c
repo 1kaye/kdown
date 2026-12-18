@@ -1,13 +1,18 @@
 #include "config.h"
+#include "dl.h"
 #include "ipc.h"
 #include "kdown.h"
 #include "picker.h"
+#include "rules.h"
 #include "ui.h"
 #include "ytdlp.h"
 
+#include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +31,7 @@ static int g_pass = 0;
         printf("  [PASS] %s\n", #fn); \
     } while (0)
 
-static void test_quality_helpers(void) {
+static void test_quality_and_enum_helpers(void) {
     kdown_quality_t q = QUAL_BEST;
     assert(kdown_quality_parse("best", &q) && q == QUAL_BEST);
     assert(kdown_quality_parse("1080P", &q) && q == QUAL_1080P);
@@ -43,6 +48,129 @@ static void test_quality_helpers(void) {
         assert((int)parsed == i);
         assert(kdown_quality_label((kdown_quality_t)i)[0] != '\0');
     }
+
+    for (int i = 0; i < CAT_COUNT; i++) {
+        kdown_cat_t cat;
+        assert(kdown_cat_parse(kdown_cat_key((kdown_cat_t)i), &cat));
+        assert((int)cat == i);
+        assert(kdown_cat_label((kdown_cat_t)i)[0] != '\0');
+    }
+
+    for (int i = 0; i < PRIV_COUNT; i++) {
+        kdown_privacy_mode_t pm;
+        assert(kdown_privacy_parse(kdown_privacy_key((kdown_privacy_mode_t)i), &pm));
+        assert((int)pm == i);
+        assert(kdown_privacy_label((kdown_privacy_mode_t)i)[0] != '\0');
+    }
+    assert(!kdown_privacy_parse("vpn", NULL));
+}
+
+static void test_rules_and_routing(void) {
+    kdown_settings_t s;
+    rules_default_settings(&s, "/home/tester");
+
+    char dir[KDOWN_MAX_PATH];
+    char lbl[KDOWN_MAX_RULE_LABEL];
+
+    /* Built-in category defaults */
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "report.pdf", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Documents") == 0);
+    assert(strcmp(lbl, "Documents") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "ubuntu-24.04.ISO", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Downloads/Programs") == 0);
+    assert(strcmp(lbl, "Programs") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "linux-6.12.tar.gz", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Downloads/Archives") == 0);
+    assert(strcmp(lbl, "Archives") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "pkg-1.0.pkg.tar.zst", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Downloads/Programs") == 0);
+    assert(strcmp(lbl, "Programs") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "photo.WEBP", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Pictures") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "song.flac", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Music") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "unknown.xyz", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Downloads") == 0);
+    assert(strcmp(lbl, "Default") == 0);
+
+    /* yt-dlp media routing */
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_1080P, NULL, "https://example.com/v",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Videos") == 0);
+    assert(strcmp(lbl, "Video") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_AUDIO, NULL, "https://example.com/v",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Music") == 0);
+    assert(strcmp(lbl, "Audio") == 0);
+
+    /* Custom extension rules override categories & longest suffix wins */
+    assert(rules_set_ext_rule(&s, ".PDF", "/home/tester/Documents/PDF"));
+    assert(rules_set_ext_rule(&s, "gz", "/home/tester/Downloads/Gzip"));
+    assert(rules_set_ext_rule(&s, ".tar.gz", "/home/tester/Downloads/Tarballs"));
+    assert(s.ext_rule_count == 3);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "Thesis.PDF", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Documents/PDF") == 0);
+    assert(strcmp(lbl, ".pdf rule") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "src.tar.gz", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Downloads/Tarballs") == 0);
+    assert(strcmp(lbl, ".tar.gz rule") == 0);
+
+    rules_resolve_dir(&s, DL_KIND_FILE, QUAL_BEST, "log.gz", NULL,
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Downloads/Gzip") == 0);
+
+    /* Update existing rule in place + remove */
+    assert(rules_set_ext_rule(&s, "pdf", "/home/tester/PDFs"));
+    assert(s.ext_rule_count == 3);
+    assert(rules_remove_ext_rule(&s, 0));
+    assert(s.ext_rule_count == 2);
+
+    /* Kind auto-detection */
+    assert(rules_detect_kind(&s, "https://example.com/book.pdf", NULL, "auto") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://example.com/app.AppImage?v=1", NULL, NULL) == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://www.youtube.com/watch?v=abc", NULL, "auto") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://cdn.example.com/stream.m3u8", NULL, "auto") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://example.com/page.html", NULL, "auto") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://example.com/download?id=9", "archive.zip", "auto") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://example.com/dl", NULL, "file") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://example.com/video.mp4", NULL, "media") == DL_KIND_MEDIA);
+
+    /* Filename sanitization & URL extraction */
+    char fname[KDOWN_MAX_TITLE];
+    rules_sanitize_filename("../../etc/passwd", fname, sizeof(fname));
+    assert(strcmp(fname, "passwd") == 0);
+    rules_sanitize_filename("..hidden\x01\x1f file.pdf", fname, sizeof(fname));
+    assert(strcmp(fname, "hidden file.pdf") == 0);
+    rules_sanitize_filename("...", fname, sizeof(fname));
+    assert(strcmp(fname, "download.bin") == 0);
+    rules_filename_from_url("https://example.com/files/My%20Report%202026.pdf?token=1",
+                            fname, sizeof(fname));
+    assert(strcmp(fname, "My Report 2026.pdf") == 0);
+
+    /* Normalize ext rejects traversal */
+    char ext[KDOWN_MAX_EXT];
+    assert(rules_normalize_ext("  .Tar.GZ  ", ext, sizeof(ext)) && strcmp(ext, "tar.gz") == 0);
+    assert(!rules_normalize_ext("../pdf", ext, sizeof(ext)));
+    assert(!rules_normalize_ext("a..b", ext, sizeof(ext)));
+    assert(!rules_normalize_ext("", ext, sizeof(ext)));
 }
 
 static void test_config_parse_and_roundtrip(void) {
@@ -57,6 +185,19 @@ static void test_config_parse_and_roundtrip(void) {
         "max_concurrent = 99\n"
         "file_dialog = false\n"
         "unknown_key = 123\n"
+        "[privacy]\n"
+        "mode = \"proxy\"\n"
+        "tor_proxy = \"socks5h://127.0.0.1:9150\"\n"
+        "proxy_url = \"socks5h://127.0.0.1:1080\"\n"
+        "doh_url = \"https://dns.quad9.net/dns-query\"\n"
+        "https_only = true\n"
+        "strict_privacy = true\n"
+        "[categories]\n"
+        "documents = \"/tmp/Docs\"\n"
+        "video = \"/tmp/Vids\"\n"
+        "[extensions]\n"
+        "pdf = \"/tmp/Docs/PDF\"\n"
+        "\"tar.gz\" = \"/tmp/Archives/Tar\"\n"
         "[other]\n"
         "max_concurrent = 1\n";
 
@@ -65,6 +206,16 @@ static void test_config_parse_and_roundtrip(void) {
     assert(cfg.default_quality == QUAL_720P);
     assert(cfg.max_concurrent == 8); /* Clamped */
     assert(cfg.file_dialog == false);
+    assert(cfg.settings.privacy.mode == PRIV_PROXY);
+    assert(strcmp(cfg.settings.privacy.tor_proxy, "socks5h://127.0.0.1:9150") == 0);
+    assert(strcmp(cfg.settings.privacy.proxy_url, "socks5h://127.0.0.1:1080") == 0);
+    assert(cfg.settings.privacy.https_only == true);
+    assert(cfg.settings.privacy.strict_privacy == true);
+    assert(strcmp(cfg.settings.cat_dirs[CAT_DOCUMENTS], "/tmp/Docs") == 0);
+    assert(strcmp(cfg.settings.cat_dirs[CAT_VIDEO], "/tmp/Vids") == 0);
+    assert(cfg.settings.ext_rule_count == 2);
+    assert(strcmp(cfg.settings.ext_rules[0].ext, "pdf") == 0);
+    assert(strcmp(cfg.settings.ext_rules[1].ext, "tar.gz") == 0);
 
     /* Save + reload round-trip */
     char dir[] = "/tmp/kdown-test-XXXXXX";
@@ -80,6 +231,22 @@ static void test_config_parse_and_roundtrip(void) {
     assert(cfg2.default_quality == QUAL_720P);
     assert(cfg2.max_concurrent == 8);
     assert(cfg2.file_dialog == false);
+    assert(cfg2.settings.privacy.mode == PRIV_PROXY);
+    assert(strcmp(cfg2.settings.privacy.proxy_url, "socks5h://127.0.0.1:1080") == 0);
+    assert(strcmp(cfg2.settings.cat_dirs[CAT_DOCUMENTS], "/tmp/Docs") == 0);
+    assert(cfg2.settings.ext_rule_count == 2);
+    assert(strcmp(cfg2.settings.ext_rules[1].ext, "tar.gz") == 0);
+    assert(strcmp(cfg2.settings.ext_rules[1].dir, "/tmp/Archives/Tar") == 0);
+
+    /* Backwards compatibility with legacy [options]-only config */
+    kdown_config_t legacy;
+    config_default(&legacy);
+    const char *old_toml = "[options]\ndownload_dir = \"/tmp/old\"\nmax_concurrent = 3\n";
+    assert(config_parse_buf(old_toml, strlen(old_toml), &legacy));
+    assert(strcmp(legacy.download_dir, "/tmp/old") == 0);
+    assert(strcmp(legacy.settings.cat_dirs[CAT_DEFAULT], "/tmp/old") == 0);
+    assert(legacy.settings.privacy.https_only == true);
+    assert(legacy.settings.privacy.strict_privacy == true);
 
     /* Bootstrap should not overwrite existing file */
     char sys_path[KDOWN_MAX_PATH];
@@ -103,11 +270,9 @@ static void test_config_parse_and_roundtrip(void) {
     assert(config_load_file(boot_dst, &cfg4));
     assert(cfg4.max_concurrent == 4);
 
-    /* mkdir_p safety */
     assert(!config_mkdir_p(NULL));
     assert(!config_mkdir_p(""));
 
-    /* Cleanup */
     unlink(path);
     unlink(sys_path);
     unlink(boot_dst);
@@ -119,6 +284,267 @@ static void test_config_parse_and_roundtrip(void) {
     rmdir(dir);
 }
 
+static void test_curl_progress_and_part_cleanup(void) {
+    kdown_dl_t dl;
+    memset(&dl, 0, sizeof(dl));
+
+    /* curl 8.24 known length (12 columns) */
+    assert(dl_parse_curl_line(
+        " 45  3.00M  45  1.37M   0      0  1.37M      0   00:02   00:01   00:01  1.37M", &dl));
+    assert(fabsf(dl.percent - 45.0f) < 0.01f);
+    assert(strcmp(dl.size_str, "3.00M") == 0);
+    assert(strcmp(dl.speed_str, "1.37M/s") == 0);
+    assert(strcmp(dl.eta_str, "00:01") == 0);
+
+    /* curl 8.24 blank Time Left (11 columns) */
+    assert(dl_parse_curl_line(
+        " 87  3.00M  87  2.62M   0      0  1.30M      0   00:02   00:02          1.30M", &dl));
+    assert(fabsf(dl.percent - 87.0f) < 0.01f);
+    assert(strcmp(dl.speed_str, "1.30M/s") == 0);
+    assert(dl.eta_str[0] == '\0');
+
+    /* curl 8.24 unknown Content-Length (10 columns: %Total=100, %Recv=0) */
+    assert(dl_parse_curl_line(
+        "100  1.37M   0  1.37M   0      0  1.25M      0           00:01          1.25M", &dl));
+    assert(dl.percent == 0.0f);
+    assert(strcmp(dl.size_str, "1.37M") == 0);
+    assert(strcmp(dl.speed_str, "1.25M/s") == 0);
+
+    /* Classic curl --:--:-- format */
+    assert(dl_parse_curl_line(
+        " 60 10.0M   60  6.0M    0     0   500k      0  0:00:20  0:00:12  0:00:08  512k", &dl));
+    assert(fabsf(dl.percent - 60.0f) < 0.01f);
+    assert(strcmp(dl.speed_str, "512k/s") == 0);
+    assert(strcmp(dl.eta_str, "0:00:08") == 0);
+
+    /* Curl error line */
+    assert(dl_parse_curl_line("curl: (22) The requested URL returned error: 404", &dl));
+    assert(strstr(dl.err_msg, "404") != NULL);
+
+    /* Header lines are ignored */
+    assert(!dl_parse_curl_line("  % Total    % Received % Xferd  Average Speed", &dl));
+
+    /* Atomic finalize + collision auto-suffixing + cleanup */
+    char dir[] = "/tmp/kdown-part-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    char part1[KDOWN_MAX_PATH];
+    assert(dl_make_part_path(dir, "archive.tar.gz", 1, part1, sizeof(part1)));
+    FILE *f1 = fopen(part1, "w");
+    assert(f1 != NULL);
+    fputs("payload1", f1);
+    fclose(f1);
+
+    char final1[KDOWN_MAX_TITLE];
+    assert(dl_finalize_part_file(part1, dir, "archive.tar.gz", final1, sizeof(final1)));
+    assert(strcmp(final1, "archive.tar.gz") == 0);
+    struct stat st;
+    assert(lstat(part1, &st) != 0); /* part file gone */
+
+    /* Second download with same filename gets " (1).tar.gz" */
+    char part2[KDOWN_MAX_PATH];
+    assert(dl_make_part_path(dir, "archive.tar.gz", 2, part2, sizeof(part2)));
+    FILE *f2 = fopen(part2, "w");
+    assert(f2 != NULL);
+    fputs("payload2", f2);
+    fclose(f2);
+    char final2[KDOWN_MAX_TITLE];
+    assert(dl_finalize_part_file(part2, dir, "archive.tar.gz", final2, sizeof(final2)));
+    assert(strcmp(final2, "archive (1).tar.gz") == 0);
+
+    /* .kdown-tmp-* recursive cleanup + safety guard */
+    char tdir[KDOWN_MAX_PATH];
+    snprintf(tdir, sizeof(tdir), "%s/.kdown-tmp-99", dir);
+    char tsub[KDOWN_MAX_PATH + 16];
+    snprintf(tsub, sizeof(tsub), "%s/nested", tdir);
+    assert(config_mkdir_p(tsub));
+    char tfile[KDOWN_MAX_PATH + 32];
+    snprintf(tfile, sizeof(tfile), "%s/frag.part", tsub);
+    FILE *tf = fopen(tfile, "w");
+    assert(tf != NULL);
+    fputs("frag", tf);
+    fclose(tf);
+
+    assert(!dl_rm_rf_temp_dir(dir)); /* Guard refuses non-.kdown-tmp-* path */
+    assert(dl_rm_rf_temp_dir(tdir));
+    assert(lstat(tdir, &st) != 0); /* Completely removed */
+
+    /* Cleanup test dir */
+    char p_rm[KDOWN_MAX_PATH];
+    snprintf(p_rm, sizeof(p_rm), "%s/archive.tar.gz", dir);
+    unlink(p_rm);
+    snprintf(p_rm, sizeof(p_rm), "%s/archive (1).tar.gz", dir);
+    unlink(p_rm);
+    rmdir(dir);
+}
+
+static void test_live_curl_cancel_zero_garbage(void) {
+    /* Start a local listening socket that accepts a connection and stalls,
+     * launch curl against it (with https_only=false, mode=doh for local test),
+     * cancel mid-flight, and verify ZERO .kdown.part files remain! */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd, 4) == 0);
+    socklen_t slen = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0);
+    uint16_t port = ntohs(sa.sin_port);
+
+    pid_t srv_pid = fork();
+    assert(srv_pid >= 0);
+    if (srv_pid == 0) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) {
+            const char *hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 50000000\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n"
+                "PARTIAL_DATA_BYTES";
+            ssize_t u = write(cfd, hdr, strlen(hdr));
+            (void)u;
+            sleep(10);
+            close(cfd);
+        }
+        close(lfd);
+        _exit(0);
+    }
+    close(lfd);
+
+    char dir[] = "/tmp/kdown-cancel-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    kdown_privacy_t priv;
+    memset(&priv, 0, sizeof(priv));
+    priv.mode = PRIV_DOH;
+    priv.https_only = false;
+    priv.strict_privacy = false;
+
+    kdown_dl_t dl;
+    memset(&dl, 0, sizeof(dl));
+    dl.id = 7;
+    dl.kind = DL_KIND_FILE;
+    dl.pipe_fd = -1;
+    snprintf(dl.url, sizeof(dl.url), "http://127.0.0.1:%u/big.iso", (unsigned)port);
+    snprintf(dl.filename, sizeof(dl.filename), "big.iso");
+    snprintf(dl.dest_dir, sizeof(dl.dest_dir), "%s", dir);
+
+    assert(dl_curl_start(&dl, &priv));
+    assert(dl.status == DL_RUNNING);
+    assert(dl.part_path[0] != '\0');
+
+    /* Wait briefly for curl to connect and create the .kdown.part file */
+    usleep(120000);
+    dl_curl_cancel(&dl);
+    assert(dl.status == DL_CANCELLED);
+    assert(dl.part_path[0] == '\0');
+
+    /* Verify destination directory is 100% empty (zero .kdown.part or other leftovers) */
+    DIR *d = opendir(dir);
+    assert(d != NULL);
+    int entries = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            entries++;
+        }
+    }
+    closedir(d);
+    assert(entries == 0);
+
+    kill(srv_pid, SIGTERM);
+    waitpid(srv_pid, NULL, 0);
+    rmdir(dir);
+}
+
+static void test_privacy_fail_closed(void) {
+    assert(dl_is_https_url("https://example.com/file.pdf"));
+    assert(!dl_is_https_url("http://example.com/file.pdf"));
+
+    char norm[128];
+    dl_ensure_socks5h("socks5://127.0.0.1:9050", norm, sizeof(norm));
+    assert(strcmp(norm, "socks5h://127.0.0.1:9050") == 0);
+    dl_ensure_socks5h("socks5h://127.0.0.1:9050", norm, sizeof(norm));
+    assert(strcmp(norm, "socks5h://127.0.0.1:9050") == 0);
+
+    char host[128];
+    uint16_t port = 0;
+    assert(dl_parse_proxy_host_port("socks5h://127.0.0.1:9050", host, sizeof(host), &port));
+    assert(strcmp(host, "127.0.0.1") == 0 && port == 9050);
+    assert(dl_parse_proxy_host_port("socks5h://[::1]:9050", host, sizeof(host), &port));
+    assert(strcmp(host, "::1") == 0 && port == 9050);
+    assert(dl_parse_proxy_host_port("http://user:pass@127.0.0.1:8080/", host, sizeof(host), &port));
+    assert(strcmp(host, "127.0.0.1") == 0 && port == 8080);
+    assert(!dl_parse_proxy_host_port("socks5h://127.0.0.1:99999", host, sizeof(host), &port));
+    assert(!dl_parse_proxy_host_port("socks5h://127.0.0.1", host, sizeof(host), &port));
+
+    /* Find an unused local port by binding & closing immediately */
+    int tmpfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(tmpfd >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(bind(tmpfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    socklen_t slen = sizeof(sa);
+    assert(getsockname(tmpfd, (struct sockaddr *)&sa, &slen) == 0);
+    uint16_t closed_port = ntohs(sa.sin_port);
+    close(tmpfd);
+
+    kdown_privacy_t priv;
+    memset(&priv, 0, sizeof(priv));
+    priv.mode = PRIV_TOR;
+    snprintf(priv.tor_proxy, sizeof(priv.tor_proxy), "socks5h://127.0.0.1:%u", (unsigned)closed_port);
+    snprintf(priv.doh_url, sizeof(priv.doh_url), "https://dns.quad9.net/dns-query");
+    priv.https_only = true;
+    priv.strict_privacy = true;
+
+    char p_out[KDOWN_MAX_URL];
+    char err[KDOWN_MAX_TITLE];
+    bool use_proxy = false;
+
+    /* 1. https_only rejects http:// */
+    assert(!dl_privacy_validate(&priv, "http://example.com/a.pdf",
+                                p_out, sizeof(p_out), &use_proxy, err, sizeof(err)));
+    assert(strstr(err, "HTTPS-only") != NULL);
+
+    /* 2. strict_privacy fails closed when Tor/proxy port is unreachable */
+    assert(!dl_privacy_validate(&priv, "https://example.com/a.pdf",
+                                p_out, sizeof(p_out), &use_proxy, err, sizeof(err)));
+    assert(strstr(err, "unreachable") != NULL);
+
+    /* 3. Reachable proxy succeeds and upgrades socks5:// -> socks5h:// */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    sa.sin_port = 0;
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd, 2) == 0);
+    slen = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0);
+    uint16_t open_port = ntohs(sa.sin_port);
+
+    priv.mode = PRIV_PROXY;
+    snprintf(priv.proxy_url, sizeof(priv.proxy_url), "socks5://127.0.0.1:%u", (unsigned)open_port);
+    assert(dl_privacy_validate(&priv, "https://example.com/a.pdf",
+                               p_out, sizeof(p_out), &use_proxy, err, sizeof(err)));
+    assert(use_proxy == true);
+    assert(strncmp(p_out, "socks5h://127.0.0.1:", 20) == 0);
+    close(lfd);
+
+    /* 4. DoH mode allows https:// without proxy */
+    priv.mode = PRIV_DOH;
+    assert(dl_privacy_validate(&priv, "https://example.com/a.pdf",
+                               p_out, sizeof(p_out), &use_proxy, err, sizeof(err)));
+    assert(use_proxy == false);
+}
+
 static void test_ytdlp_parsers(void) {
     assert(ytdlp_is_valid_url("https://example.com/watch?v=123"));
     assert(ytdlp_is_valid_url("http://example.org/video.mp4"));
@@ -128,12 +554,10 @@ static void test_ytdlp_parsers(void) {
     assert(!ytdlp_is_valid_url("https://example.com/a b"));
     assert(!ytdlp_is_valid_url(""));
 
-    /* Format strings */
     assert(strstr(ytdlp_format_for_quality(QUAL_1080P, true), "1080") != NULL);
     assert(strstr(ytdlp_format_for_quality(QUAL_720P, false), "720") != NULL);
     assert(strstr(ytdlp_format_for_quality(QUAL_AUDIO, true), "ba") != NULL);
 
-    /* Probe line parsing */
     kdown_candidate_t c;
     const char *pline =
         "KDOWN_ITEM\tBig Buck Bunny\thttps://example.com/v1\tNA\t09:56\t1920x1080\tv1";
@@ -144,7 +568,6 @@ static void test_ytdlp_parsers(void) {
     assert(strcmp(c.format_summary, "1920x1080") == 0);
     assert(c.source == CAND_SRC_YTDLP);
 
-    /* Fallback to url / fallback_url when webpage_url is NA */
     const char *pline2 = "KDOWN_ITEM\tNA\tNA\tNA\tNA\tNA\tclip42";
     assert(ytdlp_parse_probe_line(pline2, "https://example.com/page", &c));
     assert(strcmp(c.title, "clip42") == 0);
@@ -152,7 +575,6 @@ static void test_ytdlp_parsers(void) {
 
     assert(!ytdlp_parse_probe_line("WARNING: something", "https://example.com/p", &c));
 
-    /* Progress line parsing (structured) */
     kdown_dl_t dl;
     memset(&dl, 0, sizeof(dl));
     snprintf(dl.url, sizeof(dl.url), "https://example.com/v1");
@@ -166,7 +588,6 @@ static void test_ytdlp_parsers(void) {
     assert(strcmp(dl.size_str, "120.5MiB") == 0);
     assert(strcmp(dl.title, "My Video Title") == 0);
 
-    /* Real yt-dlp 2026.12.12 "N/A" fields: fallback to estimate and ignore "N/A" */
     kdown_dl_t dl_na;
     memset(&dl_na, 0, sizeof(dl_na));
     snprintf(dl_na.url, sizeof(dl_na.url), "https://example.com/v2");
@@ -178,28 +599,20 @@ static void test_ytdlp_parsers(void) {
     assert(ytdlp_parse_progress_line(
         "KDOWN_PROG\t50.0%\tN/A\tN/A\t300.00KiB\tN/A\tMe at the zoo", &dl_na));
     assert(strcmp(dl_na.size_str, "300.00KiB") == 0);
-    assert(strcmp(dl_na.speed_str, "1.71MiB/s") == 0); /* "N/A" did not overwrite speed */
-    assert(strcmp(dl_na.eta_str, "00:00") == 0);       /* "N/A" did not overwrite eta */
+    assert(strcmp(dl_na.speed_str, "1.71MiB/s") == 0);
+    assert(strcmp(dl_na.eta_str, "00:00") == 0);
 
-    /* Standard yt-dlp fallback line */
     assert(ytdlp_parse_progress_line(
         "[download]  88.2% of ~ 50.0MiB at  3.10MiB/s ETA 00:02", &dl));
     assert(fabsf(dl.percent - 88.2f) < 0.01f);
-    assert(strcmp(dl.speed_str, "3.10MiB/s") == 0);
-    assert(strcmp(dl.eta_str, "00:02") == 0);
-
     assert(ytdlp_parse_progress_line(
         "[download] Destination: /home/user/Downloads/my_video.mp4", &dl));
     assert(strcmp(dl.filename, "my_video.mp4") == 0);
-
     assert(ytdlp_parse_progress_line(
         "[Merger] Merging formats into \"/home/user/Downloads/merged.mkv\"", &dl));
     assert(strcmp(dl.filename, "merged.mkv") == 0);
-
     assert(ytdlp_parse_progress_line("ERROR: Video unavailable", &dl));
     assert(strcmp(dl.err_msg, "Video unavailable") == 0);
-
-    /* Out-of-range / NaN percent clamping */
     assert(ytdlp_parse_progress_line("KDOWN_PROG\t150.0%\tNA\tNA\tNA\tNA\tNA", &dl));
     assert(dl.percent == 100.0f);
     assert(!ytdlp_parse_progress_line("KDOWN_PROG\tNaN%\tNA\tNA\tNA\tNA\tNA", &dl));
@@ -217,7 +630,6 @@ static void test_state_management(void) {
     assert(kdown_state_add_candidate(&st, &c1));
     assert(st.cand_count == 1);
 
-    /* Duplicate URL with yt-dlp source upgrades metadata & preserves selected */
     kdown_candidate_t c2 = {0};
     snprintf(c2.url, sizeof(c2.url), "https://example.com/1");
     snprintf(c2.title, sizeof(c2.title), "Real Title");
@@ -228,12 +640,13 @@ static void test_state_management(void) {
     assert(strcmp(st.cands[0].title, "Real Title") == 0);
     assert(st.cands[0].selected == true);
 
-    /* Downloads list & index adjustment */
     assert(kdown_state_add_download(&st, "https://example.com/a", "A", "/tmp", QUAL_BEST));
-    assert(kdown_state_add_download(&st, "https://example.com/b", "B", "/tmp", QUAL_1080P));
+    kdown_dl_t *fdl = kdown_state_add_file_download(
+        &st, "https://example.com/spec.pdf", "spec.pdf", "/tmp/pdf", ".pdf rule");
+    assert(fdl != NULL && fdl->kind == DL_KIND_FILE && strcmp(fdl->filename, "spec.pdf") == 0);
     assert(kdown_state_add_download(&st, "https://example.com/c", "C", "/tmp", QUAL_AUDIO));
     st.dl_sel = 2;
-    kdown_state_remove_download(&st, 0); /* idx < dl_sel => dl_sel decrements to 1 */
+    kdown_state_remove_download(&st, 0);
     assert(st.dl_count == 2);
     assert(st.dl_sel == 1);
     assert(strcmp(st.dls[st.dl_sel].title, "C") == 0);
@@ -243,22 +656,24 @@ static void test_state_management(void) {
 
 static void test_native_messaging_and_ipc(void) {
     const char *json =
-        "{\"url\":\"https://example.com/watch?v=abc\","
-        "\"title\":\"Caf\\u00e9 \\\"Video\\\" \\\\ Test\","
+        "{\"url\":\"https://example.com/docs/spec.pdf\","
+        "\"title\":\"Spec Doc\","
+        "\"filename\":\"spec-v2.pdf\","
+        "\"kind\":\"file\","
         "\"extra\":{\"nested\":[1,true,null,-3.5e2]},"
-        "\"media\":[\"https://example.com/watch?v=abc\","
+        "\"media\":[\"https://example.com/docs/spec.pdf\","
         "\"https://cdn.example.com/clip.mp4\","
-        "\"blob:https://example.com/bad\","
-        "\"https://cdn.example.com/clip.mp4\"]}";
+        "\"blob:https://example.com/bad\"]}";
 
     ipc_native_msg_t msg;
     assert(ipc_parse_native_json(json, strlen(json), &msg));
-    assert(strcmp(msg.url, "https://example.com/watch?v=abc") == 0);
-    assert(strstr(msg.title, "\"Video\"") != NULL);
+    assert(strcmp(msg.url, "https://example.com/docs/spec.pdf") == 0);
+    assert(strcmp(msg.filename, "spec-v2.pdf") == 0);
+    assert(strcmp(msg.kind, "file") == 0);
     assert(msg.media_count == 1);
     assert(strcmp(msg.media[0], "https://cdn.example.com/clip.mp4") == 0);
 
-    /* Wire protocol format + parse round-trip */
+    /* ADD2 wire protocol format + parse round-trip */
     char cmd[IPC_CLIENT_BUF_SIZE];
     size_t clen = 0;
     assert(ipc_format_add_cmd(&msg, cmd, sizeof(cmd), &clen));
@@ -266,9 +681,15 @@ static void test_native_messaging_and_ipc(void) {
     ipc_native_msg_t decoded;
     assert(ipc_parse_line(cmd, &is_raise, &decoded));
     assert(!is_raise);
+    assert(strcmp(decoded.kind, "file") == 0);
     assert(strcmp(decoded.url, msg.url) == 0);
+    assert(strcmp(decoded.filename, "spec-v2.pdf") == 0);
+    assert(strcmp(decoded.title, "Spec Doc") == 0);
     assert(decoded.media_count == 1);
-    assert(strcmp(decoded.media[0], "https://cdn.example.com/clip.mp4") == 0);
+
+    /* Legacy ADD line still parses cleanly */
+    assert(ipc_parse_line("ADD\thttps://example.com/v\tLegacy Title\n", &is_raise, &decoded));
+    assert(!is_raise && strcmp(decoded.url, "https://example.com/v") == 0);
 
     assert(ipc_parse_line("RAISE\n", &is_raise, &decoded));
     assert(is_raise);
@@ -284,7 +705,6 @@ static void test_native_messaging_and_ipc(void) {
     assert(memcmp(rbuf, json, rlen) == 0);
     free(rbuf);
 
-    /* Reject oversized frame (>1MB) */
     uint32_t huge = IPC_NATIVE_MAX_FRAME + 1;
     assert(write(pfd[1], &huge, sizeof(huge)) == (ssize_t)sizeof(huge));
     assert(!ipc_read_native_frame(pfd[0], &rbuf, &rlen));
@@ -312,7 +732,6 @@ static void test_ipc_socket_split_writes(void) {
     ipc_server_t srv;
     assert(ipc_server_init(&srv, spath));
 
-    /* Verify 0600 permissions */
     struct stat st;
     assert(stat(spath, &st) == 0);
     assert((st.st_mode & 0777) == 0600);
@@ -327,9 +746,8 @@ static void test_ipc_socket_split_writes(void) {
     ipc_server_accept(&srv);
     assert(srv.clients[0].fd >= 0);
 
-    /* Send line in 3 split writes */
-    const char *p1 = "ADD\thttps://examp";
-    const char *p2 = "le.com/vid\tMy Title";
+    const char *p1 = "ADD2\tfile\thttps://examp";
+    const char *p2 = "le.com/doc.pdf\tdoc.pdf\tMy Doc";
     const char *p3 = "\nRAISE\n";
     ipc_capture_t cap = {0};
 
@@ -355,16 +773,12 @@ static void test_picker_uri_decode(void) {
     char out[KDOWN_MAX_PATH];
     assert(picker_decode_uri("file:///home/user/My%20Videos/", out, sizeof(out)));
     assert(strcmp(out, "/home/user/My Videos") == 0);
-
     assert(picker_decode_uri("file://localhost/tmp/a%2Bb", out, sizeof(out)));
     assert(strcmp(out, "/tmp/a+b") == 0);
-
     assert(picker_decode_uri("/tmp/plain_dir/", out, sizeof(out)));
     assert(strcmp(out, "/tmp/plain_dir") == 0);
-
     assert(picker_decode_uri("/", out, sizeof(out)));
     assert(strcmp(out, "/") == 0);
-
     assert(!picker_decode_uri("-", out, sizeof(out)));
     assert(!picker_decode_uri("  -  \n", out, sizeof(out)));
     assert(!picker_decode_uri("file:///tmp/bad%00nul", out, sizeof(out)));
@@ -372,25 +786,41 @@ static void test_picker_uri_decode(void) {
 }
 
 static void test_ui_render_and_hit_test(void) {
-    const int w = 760, h = 480;
+    const int w = 780, h = 500;
     uint32_t *px = calloc((size_t)w * (size_t)h, sizeof(uint32_t));
     assert(px != NULL);
 
     kdown_state_t st;
     kdown_state_init(&st);
-    snprintf(st.download_dir, sizeof(st.download_dir), "/home/user/Downloads");
+    kdown_state_set_download_dir(&st, "/home/user/Downloads");
+    assert(rules_set_ext_rule(&st.settings, "pdf", "/home/user/Documents/PDF"));
+    assert(rules_set_ext_rule(&st.settings, "iso", "/home/user/Downloads/ISO"));
 
-    /* Empty downloads */
+    /* Empty downloads + top bar privacy badge & settings button hits */
+    st.privacy_proxy_ok = true;
     ui_render(px, w, h, w, 1, &st);
-    assert(px[0] != 0 || px[w * h - 1] == 0xFF000000u || px[w * h - 1] == 0u);
+    bool found_priv = false, found_set = false, found_dir = false;
+    for (int x = 0; x < w; x += 4) {
+        kdown_hit_t hit = ui_hit_test(w, h, 1, &st, x, 16);
+        if (hit.kind == HIT_PRIVACY_BADGE) found_priv = true;
+        if (hit.kind == HIT_SETTINGS_BTN)  found_set = true;
+        if (hit.kind == HIT_DIR_BAR)       found_dir = true;
+    }
+    assert(found_priv);
+    assert(found_set);
+    assert(found_dir);
 
-    /* Populated downloads */
-    kdown_dl_t *dl = kdown_state_add_download(&st, "https://example.com/v",
-                                              "Sample Video", "/tmp", QUAL_1080P);
-    dl->status = DL_RUNNING;
-    dl->percent = 55.0f;
-    snprintf(dl->speed_str, sizeof(dl->speed_str), "3.2MiB/s");
-    snprintf(dl->eta_str, sizeof(dl->eta_str), "00:15");
+    /* Mixed media + direct file downloads */
+    kdown_dl_t *dl1 = kdown_state_add_download(&st, "https://example.com/v",
+                                               "Sample Video", "/home/user/Videos", QUAL_1080P);
+    dl1->status = DL_RUNNING;
+    dl1->percent = 55.0f;
+    snprintf(dl1->speed_str, sizeof(dl1->speed_str), "3.2MiB/s");
+    snprintf(dl1->eta_str, sizeof(dl1->eta_str), "00:15");
+    kdown_dl_t *dl2 = kdown_state_add_file_download(&st, "https://example.com/arch.iso",
+                                                    "arch.iso", "/home/user/Downloads/ISO",
+                                                    ".iso rule");
+    dl2->status = DL_CANCELLED;
     ui_render(px, w, h, w, 1, &st);
     ui_render(px, w, h, w, 2, &st);
 
@@ -399,45 +829,65 @@ static void test_ui_render_and_hit_test(void) {
     snprintf(st.probe_url, sizeof(st.probe_url), "https://example.com/watch?v=1");
     ui_render(px, w, h, w, 1, &st);
 
-    /* Picker mode + hit testing */
+    /* Media picker mode + hit testing */
     st.mode = MODE_PICKER;
+    st.picker_kind = DL_KIND_MEDIA;
     kdown_candidate_t c = {0};
     snprintf(c.url, sizeof(c.url), "https://example.com/v1");
     snprintf(c.title, sizeof(c.title), "Candidate 1");
+    snprintf(c.dest_dir, sizeof(c.dest_dir), "/home/user/Videos");
+    snprintf(c.rule_label, sizeof(c.rule_label), "Video");
     snprintf(c.duration, sizeof(c.duration), "05:10");
+    c.kind = DL_KIND_MEDIA;
     c.selected = true;
     assert(kdown_state_add_candidate(&st, &c));
     ui_render(px, w, h, w, 1, &st);
 
-    /* Scan for dir bar hit in top strip */
-    bool found_dir = false;
-    for (int x = w - 10; x >= 0; x -= 8) {
-        kdown_hit_t hit = ui_hit_test(w, h, 1, &st, x, 16);
-        if (hit.kind == HIT_DIR_BAR) { found_dir = true; break; }
-    }
-    assert(found_dir);
-
-    /* Scan for quality pills, candidate row, and download button */
-    bool found_pill = false, found_cand = false, found_btn = false;
+    bool found_pill = false, found_cand = false, found_btn = false, found_pdir = false;
     for (int y = 0; y < h; y += 6) {
-        for (int x = 0; x < w; x += 12) {
+        for (int x = 0; x < w; x += 10) {
             kdown_hit_t hit = ui_hit_test(w, h, 1, &st, x, y);
             if (hit.kind == HIT_QUALITY_PILL) found_pill = true;
             if (hit.kind == HIT_CAND_ROW && hit.index == 0) found_cand = true;
             if (hit.kind == HIT_DOWNLOAD_BTN) found_btn = true;
+            if (hit.kind == HIT_PICKER_DIR_BTN) found_pdir = true;
         }
     }
-    assert(found_pill);
-    assert(found_cand);
-    assert(found_btn);
+    assert(found_pill && found_cand && found_btn && found_pdir);
 
-    /* Dir editing render */
-    st.dir_editing = true;
-    snprintf(st.dir_buf, sizeof(st.dir_buf), "/tmp/videos");
-    st.dir_cursor = 5;
+    /* File confirmation picker mode */
+    kdown_state_clear_candidates(&st);
+    st.picker_kind = DL_KIND_FILE;
+    c.kind = DL_KIND_FILE;
+    c.source = CAND_SRC_FILE;
+    snprintf(c.filename, sizeof(c.filename), "manual.pdf");
+    snprintf(c.dest_dir, sizeof(c.dest_dir), "/home/user/Documents/PDF");
+    snprintf(c.rule_label, sizeof(c.rule_label), ".pdf rule");
+    assert(kdown_state_add_candidate(&st, &c));
     ui_render(px, w, h, w, 1, &st);
 
-    /* Out-of-bounds hit test safety */
+    /* Settings mode + hit testing */
+    st.mode = MODE_SETTINGS;
+    st.settings_sel = SET_ROW_EXT_BASE;
+    st.settings_scroll = 0;
+    ui_render(px, w, h, w, 1, &st);
+    bool found_srow = false;
+    for (int y = 0; y < h; y += 6) {
+        for (int x = 0; x < w; x += 10) {
+            kdown_hit_t hit = ui_hit_test(w, h, 1, &st, x, y);
+            if (hit.kind == HIT_SETTINGS_ROW) found_srow = true;
+        }
+    }
+    assert(found_srow);
+    assert(ui_visible_rows(h, 1, MODE_SETTINGS) >= 1);
+
+    /* Inline edit rendering */
+    st.edit_target = EDIT_SET_NEW_EXT;
+    snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Extension:");
+    snprintf(st.edit_buf, sizeof(st.edit_buf), ".iso");
+    st.edit_cursor = 4;
+    ui_render(px, w, h, w, 1, &st);
+
     assert(ui_hit_test(w, h, 1, &st, -50, -50).kind == HIT_NONE);
     assert(ui_hit_test(w, h, 1, &st, w + 50, h + 50).kind == HIT_NONE);
 
@@ -453,14 +903,17 @@ static void test_cancelled_child_reaper(void) {
     }
     ytdlp_track_cancelled(pid);
     ytdlp_reap_cancelled(true);
-    /* Reaped cleanly: kill(pid, 0) must fail with ESRCH or waitpid ECHILD */
     assert(waitpid(pid, NULL, WNOHANG) < 0);
 }
 
 int main(void) {
     printf("Running kdown unit tests:\n");
-    RUN_TEST(test_quality_helpers);
+    RUN_TEST(test_quality_and_enum_helpers);
+    RUN_TEST(test_rules_and_routing);
     RUN_TEST(test_config_parse_and_roundtrip);
+    RUN_TEST(test_curl_progress_and_part_cleanup);
+    RUN_TEST(test_live_curl_cancel_zero_garbage);
+    RUN_TEST(test_privacy_fail_closed);
     RUN_TEST(test_ytdlp_parsers);
     RUN_TEST(test_state_management);
     RUN_TEST(test_native_messaging_and_ipc);

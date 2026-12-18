@@ -1,7 +1,9 @@
 #include "config.h"
+#include "dl.h"
 #include "ipc.h"
 #include "kdown.h"
 #include "picker.h"
+#include "rules.h"
 #include "ui.h"
 #include "ytdlp.h"
 
@@ -59,8 +61,10 @@ static void prop_state_downloads_model(void) {
         if (op == 0 || (op == 1 && model_count == 0)) {
             char url[64];
             snprintf(url, sizeof(url), "https://example.com/v/%d", step);
-            kdown_dl_t *dl = kdown_state_add_download(&st, url, "T", "/tmp",
-                                                      (kdown_quality_t)rng_u32(QUAL_COUNT));
+            kdown_dl_t *dl = (step & 1)
+                ? kdown_state_add_file_download(&st, url, "file.pdf", "/tmp", "Documents")
+                : kdown_state_add_download(&st, url, "T", "/tmp",
+                                           (kdown_quality_t)rng_u32(QUAL_COUNT));
             if (model_count < KDOWN_MAX_DOWNLOADS) {
                 assert(dl != NULL);
                 assert(dl->id == next_id);
@@ -112,11 +116,10 @@ static void prop_candidates_unique(void) {
         uint32_t id = rng_u32(40);
         snprintf(c.url, sizeof(c.url), "https://example.com/video/%u", id);
         snprintf(c.title, sizeof(c.title), "Title %u", id);
-        c.source = (kdown_cand_source_t)rng_u32(3);
+        c.source = (kdown_cand_source_t)rng_u32(4);
         c.selected = (rng_u32(2) == 1);
         kdown_state_add_candidate(&st, &c);
 
-        /* Verify strict URL uniqueness and exact selected count */
         size_t sel_check = 0;
         for (size_t a = 0; a < st.cand_count; a++) {
             if (st.cands[a].selected) sel_check++;
@@ -130,7 +133,7 @@ static void prop_candidates_unique(void) {
     kdown_state_free(&st);
 }
 
-/* 3. Config TOML fuzzing */
+/* 3. Config TOML fuzzing (all sections) */
 static void prop_fuzz_config(void) {
     char buf[512];
     for (int i = 0; i < 2000; i++) {
@@ -141,16 +144,17 @@ static void prop_fuzz_config(void) {
         assert(config_parse_buf(buf, len, &cfg));
         assert(cfg.max_concurrent >= 1 && cfg.max_concurrent <= 8);
         assert(cfg.default_quality < QUAL_COUNT);
+        assert(cfg.settings.privacy.mode < PRIV_COUNT);
+        assert(cfg.settings.ext_rule_count <= KDOWN_MAX_EXT_RULES);
         assert(memchr(cfg.download_dir, '\0', sizeof(cfg.download_dir)) != NULL);
     }
 }
 
-/* 4. Native messaging JSON fuzzing & round-trip */
+/* 4. Native messaging JSON fuzzing & ADD2 round-trip */
 static void prop_fuzz_ipc_json(void) {
     char buf[512];
     ipc_native_msg_t msg;
 
-    /* Pure fuzz */
     for (int i = 0; i < 2500; i++) {
         size_t len = rng_u32(sizeof(buf) - 1);
         fill_rand_bytes(buf, len);
@@ -160,14 +164,16 @@ static void prop_fuzz_ipc_json(void) {
         }
     }
 
-    /* Valid structured round-trip through JSON -> ADD wire cmd -> parse_line */
     for (int i = 0; i < 500; i++) {
         uint32_t mcnt = rng_u32(6);
+        const char *kind = (i & 1) ? "file" : "media";
         char json[4096];
         int pos = snprintf(json, sizeof(json),
                            "{\"url\":\"https://example.com/p/%d\","
-                           "\"title\":\"Video #%d \\\"ok\\\"\",\"media\":[",
-                           i, i);
+                           "\"title\":\"Item #%d \\\"ok\\\"\","
+                           "\"filename\":\"item_%d.pdf\","
+                           "\"kind\":\"%s\",\"media\":[",
+                           i, i, i, kind);
         for (uint32_t m = 0; m < mcnt; m++) {
             pos += snprintf(json + pos, sizeof(json) - (size_t)pos,
                             "%s\"https://cdn.example.com/m/%d/%u.mp4\"",
@@ -177,6 +183,7 @@ static void prop_fuzz_ipc_json(void) {
 
         assert(ipc_parse_native_json(json, (size_t)pos, &msg));
         assert(msg.media_count == mcnt);
+        assert(strcmp(msg.kind, kind) == 0);
 
         char wire[IPC_CLIENT_BUF_SIZE];
         size_t wlen = 0;
@@ -187,6 +194,8 @@ static void prop_fuzz_ipc_json(void) {
         assert(ipc_parse_line(wire, &is_raise, &dec));
         assert(!is_raise);
         assert(strcmp(dec.url, msg.url) == 0);
+        assert(strcmp(dec.kind, kind) == 0);
+        assert(strcmp(dec.filename, msg.filename) == 0);
         assert(dec.media_count == mcnt);
     }
 }
@@ -221,7 +230,77 @@ static void prop_fuzz_ytdlp(void) {
     }
 }
 
-/* 6. Picker URI decoder fuzzing */
+/* 6. Rules, filename sanitization & routing fuzzing */
+static void prop_fuzz_rules(void) {
+    char buf[256];
+    char fname[KDOWN_MAX_TITLE];
+    char ext[KDOWN_MAX_EXT];
+    char dir[KDOWN_MAX_PATH];
+    char lbl[KDOWN_MAX_RULE_LABEL];
+
+    kdown_settings_t s;
+    rules_default_settings(&s, "/home/fuzz");
+    rules_set_ext_rule(&s, "pdf", "/home/fuzz/PDF");
+    rules_set_ext_rule(&s, "tar.gz", "/home/fuzz/Tar");
+
+    for (int i = 0; i < 2500; i++) {
+        size_t len = rng_u32(sizeof(buf) - 1);
+        fill_rand_bytes(buf, len);
+
+        rules_sanitize_filename(buf, fname, sizeof(fname));
+        assert(fname[0] != '\0');
+        assert(strchr(fname, '/') == NULL);
+        assert(strchr(fname, '\\') == NULL);
+        assert(strstr(fname, "..") == NULL);
+        assert(fname[0] != '.');
+        for (size_t k = 0; fname[k]; k++) {
+            unsigned char c = (unsigned char)fname[k];
+            assert(c >= 0x20 && c != 0x7f);
+        }
+
+        rules_filename_from_url(buf, fname, sizeof(fname));
+        assert(fname[0] != '\0');
+        assert(strchr(fname, '/') == NULL);
+        assert(strstr(fname, "..") == NULL);
+
+        if (rules_normalize_ext(buf, ext, sizeof(ext))) {
+            assert(ext[0] != '\0' && ext[0] != '.');
+            assert(strstr(ext, "..") == NULL);
+            assert(strchr(ext, '/') == NULL);
+        }
+
+        rules_resolve_dir(&s, (i & 1) ? DL_KIND_FILE : DL_KIND_MEDIA,
+                          (kdown_quality_t)rng_u32(QUAL_COUNT),
+                          fname, buf, dir, sizeof(dir), lbl, sizeof(lbl));
+        assert(dir[0] != '\0');
+        assert(lbl[0] != '\0');
+    }
+}
+
+/* 7. curl progress & proxy URL parser fuzzing */
+static void prop_fuzz_curl_and_privacy(void) {
+    char buf[256];
+    kdown_dl_t dl;
+    char host[128];
+    uint16_t port = 0;
+
+    for (int i = 0; i < 2500; i++) {
+        size_t len = rng_u32(sizeof(buf) - 1);
+        fill_rand_bytes(buf, len);
+
+        memset(&dl, 0, sizeof(dl));
+        dl_parse_curl_line(buf, &dl);
+        assert(isfinite(dl.percent));
+        assert(dl.percent >= 0.0f && dl.percent <= 100.0f);
+
+        if (dl_parse_proxy_host_port(buf, host, sizeof(host), &port)) {
+            assert(host[0] != '\0');
+            assert(port >= 1);
+        }
+    }
+}
+
+/* 8. Picker URI decoder fuzzing */
 static void prop_fuzz_picker_uri(void) {
     char buf[256];
     char out[KDOWN_MAX_PATH];
@@ -239,7 +318,7 @@ static void prop_fuzz_picker_uri(void) {
     }
 }
 
-/* 7. Randomized AF_UNIX multi-chunk split-write IPC server test */
+/* 9. Randomized AF_UNIX multi-chunk split-write IPC server test */
 typedef struct {
     int count;
     int valid_adds;
@@ -284,9 +363,9 @@ static void prop_ipc_split_writes(void) {
 
         char payload[512];
         int plen = snprintf(payload, sizeof(payload),
-                            "ADD\thttps://example.com/c/%d\tTitle %d\n"
+                            "ADD2\tfile\thttps://example.com/c/%d.pdf\t%d.pdf\tDoc %d\n"
                             "ADD\thttps://example.com/d/%d\tSecond %d\n",
-                            conn, conn, conn, conn);
+                            conn, conn, conn, conn, conn);
         expected += 2;
 
         size_t off = 0;
@@ -308,22 +387,31 @@ static void prop_ipc_split_writes(void) {
     rmdir(dir);
 }
 
-/* 8. Randomized UI render & hit-test fuzzing (ASan/UBSan safety) */
+/* 10. Randomized UI render & hit-test fuzzing across ALL 4 modes */
 static void prop_fuzz_ui(void) {
     kdown_state_t st;
     kdown_state_init(&st);
-    snprintf(st.download_dir, sizeof(st.download_dir), "/home/user/Videos");
+    kdown_state_set_download_dir(&st, "/home/user/Downloads");
+    rules_set_ext_rule(&st.settings, "pdf", "/home/user/Documents/PDF");
+    rules_set_ext_rule(&st.settings, "iso", "/home/user/Downloads/ISO");
+    rules_set_ext_rule(&st.settings, "tar.gz", "/home/user/Downloads/Tarballs");
+
     for (int i = 0; i < 8; i++) {
         kdown_candidate_t c = {0};
         snprintf(c.url, sizeof(c.url), "https://example.com/c/%d", i);
-        snprintf(c.title, sizeof(c.title), "Video Candidate #%d", i);
+        snprintf(c.title, sizeof(c.title), "Candidate #%d", i);
+        snprintf(c.filename, sizeof(c.filename), "file_%d.pdf", i);
+        snprintf(c.dest_dir, sizeof(c.dest_dir), "/home/user/Documents/PDF");
+        snprintf(c.rule_label, sizeof(c.rule_label), ".pdf rule");
         snprintf(c.duration, sizeof(c.duration), "0%d:30", i);
         c.selected = (i & 1) != 0;
+        c.kind = (i & 1) ? DL_KIND_FILE : DL_KIND_MEDIA;
         kdown_state_add_candidate(&st, &c);
 
-        kdown_dl_t *dl = kdown_state_add_download(&st, c.url, c.title,
-                                                  st.download_dir,
-                                                  (kdown_quality_t)(i % QUAL_COUNT));
+        kdown_dl_t *dl = (i & 1)
+            ? kdown_state_add_file_download(&st, c.url, c.filename, c.dest_dir, c.rule_label)
+            : kdown_state_add_download(&st, c.url, c.title, "/home/user/Videos",
+                                       (kdown_quality_t)(i % QUAL_COUNT));
         dl->status = (kdown_dl_status_t)(i % 5);
         dl->percent = (float)(i * 14);
     }
@@ -331,18 +419,29 @@ static void prop_fuzz_ui(void) {
     uint32_t *px = malloc(900u * 600u * sizeof(uint32_t));
     assert(px != NULL);
 
-    for (int iter = 0; iter < 80; iter++) {
+    for (int iter = 0; iter < 120; iter++) {
         int w = 1 + (int)rng_u32(900);
         int h = 1 + (int)rng_u32(600);
         int scale = 1 + (int)rng_u32(3);
-        st.mode = (kdown_mode_t)rng_u32(3);
-        st.dir_editing = (rng_u32(4) == 0);
-        if (st.dir_editing) {
-            snprintf(st.dir_buf, sizeof(st.dir_buf), "/tmp/path_%d", iter);
-            st.dir_cursor = rng_u32((uint32_t)(strlen(st.dir_buf) + 1));
+        st.mode = (kdown_mode_t)rng_u32(4);
+        st.picker_kind = (kdown_dl_kind_t)rng_u32(2);
+        st.settings.privacy.mode = (kdown_privacy_mode_t)rng_u32(PRIV_COUNT);
+        st.privacy_proxy_ok = (rng_u32(2) == 1);
+        st.settings_sel = rng_u32((uint32_t)kdown_settings_row_count(&st));
+        st.edit_target = (rng_u32(4) == 0)
+            ? (kdown_edit_target_t)(1 + rng_u32(8))
+            : EDIT_NONE;
+        st.dir_editing = (st.edit_target == EDIT_TOP_DIR);
+        if (st.edit_target != EDIT_NONE) {
+            snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Prompt %d:", iter);
+            snprintf(st.edit_buf, sizeof(st.edit_buf), "/tmp/path_%d", iter);
+            st.edit_cursor = rng_u32((uint32_t)(strlen(st.edit_buf) + 1));
+            snprintf(st.dir_buf, sizeof(st.dir_buf), "%s", st.edit_buf);
+            st.dir_cursor = st.edit_cursor;
         }
         ui_render(px, w, h, w, scale, &st);
 
+        size_t srows = kdown_settings_row_count(&st);
         for (int h_i = 0; h_i < 20; h_i++) {
             int x = (int)rng_u32((uint32_t)(w + 40)) - 20;
             int y = (int)rng_u32((uint32_t)(h + 40)) - 20;
@@ -355,6 +454,12 @@ static void prop_fuzz_ui(void) {
             }
             if (hit.kind == HIT_DL_ROW) {
                 assert(hit.index >= 0 && (size_t)hit.index < st.dl_count);
+            }
+            if (hit.kind == HIT_SETTINGS_ROW) {
+                assert(hit.index >= 0 && (size_t)hit.index < srows);
+            }
+            if (hit.kind == HIT_SETTINGS_DEL_BTN) {
+                assert(hit.index >= 0 && (size_t)hit.index < st.settings.ext_rule_count);
             }
         }
         (void)ui_visible_rows(h, scale, st.mode);
@@ -382,6 +487,10 @@ int main(void) {
     printf("  [PASS] prop_fuzz_ipc_json\n");
     prop_fuzz_ytdlp();
     printf("  [PASS] prop_fuzz_ytdlp\n");
+    prop_fuzz_rules();
+    printf("  [PASS] prop_fuzz_rules\n");
+    prop_fuzz_curl_and_privacy();
+    printf("  [PASS] prop_fuzz_curl_and_privacy\n");
     prop_fuzz_picker_uri();
     printf("  [PASS] prop_fuzz_picker_uri\n");
     prop_ipc_split_writes();
@@ -389,6 +498,6 @@ int main(void) {
     prop_fuzz_ui();
     printf("  [PASS] prop_fuzz_ui\n");
 
-    printf("All 8 property & fuzz suites passed (0 [XFAIL]).\n");
+    printf("All 10 property & fuzz suites passed (0 [XFAIL]).\n");
     return 0;
 }
