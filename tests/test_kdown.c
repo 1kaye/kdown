@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -164,6 +165,21 @@ static void test_ytdlp_parsers(void) {
     assert(strcmp(dl.eta_str, "00:12") == 0);
     assert(strcmp(dl.size_str, "120.5MiB") == 0);
     assert(strcmp(dl.title, "My Video Title") == 0);
+
+    /* Real yt-dlp 2026.12.12 "N/A" fields: fallback to estimate and ignore "N/A" */
+    kdown_dl_t dl_na;
+    memset(&dl_na, 0, sizeof(dl_na));
+    snprintf(dl_na.url, sizeof(dl_na.url), "https://example.com/v2");
+    snprintf(dl_na.title, sizeof(dl_na.title), "https://example.com/v2");
+    assert(ytdlp_parse_progress_line(
+        "KDOWN_PROG\t1.4%\t1.71MiB/s\t00:00\tN/A\t218.53KiB\tMe at the zoo", &dl_na));
+    assert(strcmp(dl_na.size_str, "218.53KiB") == 0);
+    assert(strcmp(dl_na.title, "Me at the zoo") == 0);
+    assert(ytdlp_parse_progress_line(
+        "KDOWN_PROG\t50.0%\tN/A\tN/A\t300.00KiB\tN/A\tMe at the zoo", &dl_na));
+    assert(strcmp(dl_na.size_str, "300.00KiB") == 0);
+    assert(strcmp(dl_na.speed_str, "1.71MiB/s") == 0); /* "N/A" did not overwrite speed */
+    assert(strcmp(dl_na.eta_str, "00:00") == 0);       /* "N/A" did not overwrite eta */
 
     /* Standard yt-dlp fallback line */
     assert(ytdlp_parse_progress_line(
@@ -429,6 +445,18 @@ static void test_ui_render_and_hit_test(void) {
     free(px);
 }
 
+static void test_cancelled_child_reaper(void) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        _exit(0);
+    }
+    ytdlp_track_cancelled(pid);
+    ytdlp_reap_cancelled(true);
+    /* Reaped cleanly: kill(pid, 0) must fail with ESRCH or waitpid ECHILD */
+    assert(waitpid(pid, NULL, WNOHANG) < 0);
+}
+
 int main(void) {
     printf("Running kdown unit tests:\n");
     RUN_TEST(test_quality_helpers);
@@ -439,6 +467,7 @@ int main(void) {
     RUN_TEST(test_ipc_socket_split_writes);
     RUN_TEST(test_picker_uri_decode);
     RUN_TEST(test_ui_render_and_hit_test);
+    RUN_TEST(test_cancelled_child_reaper);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

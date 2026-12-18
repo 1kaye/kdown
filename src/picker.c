@@ -1,4 +1,5 @@
 #include "picker.h"
+#include "ytdlp.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -445,7 +446,15 @@ bool picker_poll(kdown_picker_t *pk, char *out_dir, size_t out_cap) {
     pk->pipe_fd = -1;
     if (pk->pid > 0) {
         int wst = 0;
-        waitpid(pk->pid, &wst, WNOHANG);
+        pid_t r;
+        do {
+            r = waitpid(pk->pid, &wst, WNOHANG);
+        } while (r < 0 && errno == EINTR);
+        if (r == 0) {
+            do {
+                r = waitpid(pk->pid, &wst, 0);
+            } while (r < 0 && errno == EINTR);
+        }
         pk->pid = 0;
     }
 
@@ -474,8 +483,7 @@ void picker_cancel(kdown_picker_t *pk) {
         pk->pipe_fd = -1;
     }
     if (pk->pid > 0) {
-        int wst = 0;
-        waitpid(pk->pid, &wst, WNOHANG);
+        ytdlp_track_cancelled(pk->pid);
         pk->pid = 0;
     }
     pk->len = 0;

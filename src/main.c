@@ -23,6 +23,33 @@
 
 #define KDOWN_VERSION "0.1.0"
 
+static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_sigchld_received = 0;
+
+static void on_term_signal(int sig) {
+    (void)sig;
+    g_stop_requested = 1;
+}
+
+static void on_chld_signal(int sig) {
+    (void)sig;
+    g_sigchld_received = 1;
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* No SA_RESTART so poll() wakes cleanly */
+    sa.sa_handler = on_term_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    sa.sa_flags = SA_NOCLDSTOP; /* No SA_RESTART so poll() wakes to reap cancelled children */
+    sa.sa_handler = on_chld_signal;
+    sigaction(SIGCHLD, &sa, NULL);
+}
+
 typedef struct {
     struct kdown_wl *wl;
     kdown_state_t st;
@@ -835,13 +862,19 @@ int main(int argc, char **argv) {
 
     wl_get_size(app.wl, &app.pw, &app.ph, &app.ui_scale);
     app.dirty = true;
+    install_signal_handlers();
 
     if (cli_url && *cli_url) {
         start_probe(&app, cli_url, NULL, NULL, 0);
     }
 
     /* Main single-threaded poll() loop (0.0% idle CPU) */
-    while (!app.quit) {
+    while (!app.quit && !g_stop_requested) {
+        if (g_sigchld_received) {
+            g_sigchld_received = 0;
+            ytdlp_reap_cancelled(false);
+        }
+
         int64_t now = now_mono_ms();
         if (app.st.status_msg[0] && app.st.status_until_ms > 0 && now >= app.st.status_until_ms) {
             app.st.status_msg[0] = '\0';
@@ -853,8 +886,9 @@ int main(int argc, char **argv) {
             redraw(&app);
         }
 
+        if (g_stop_requested) break;
         if (!wl_prepare_read(app.wl)) break;
-        if (app.dirty && wl_can_draw(app.wl)) {
+        if (g_stop_requested || (app.dirty && wl_can_draw(app.wl))) {
             wl_finish_read(app.wl, false);
             continue;
         }
@@ -937,8 +971,14 @@ int main(int argc, char **argv) {
         int pr = poll(pfds, nfds, timeout);
         if (pr < 0) {
             wl_finish_read(app.wl, false);
-            if (errno != EINTR) break;
-            continue;
+            if (errno == EINTR) {
+                if (g_sigchld_received) {
+                    g_sigchld_received = 0;
+                    ytdlp_reap_cancelled(false);
+                }
+                continue;
+            }
+            break;
         }
 
         if (pr > 0 && (pfds[0].revents & POLLOUT)) {
@@ -1024,8 +1064,9 @@ int main(int argc, char **argv) {
 
     picker_cancel(&app.picker);
     ytdlp_probe_cancel(&app.probe);
-    ipc_server_close(&app.ipc);
     kdown_state_free(&app.st);
+    ytdlp_reap_cancelled(true);
+    ipc_server_close(&app.ipc);
     wl_destroy(app.wl);
     return 0;
 }

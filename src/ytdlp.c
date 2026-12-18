@@ -225,7 +225,9 @@ const char *ytdlp_format_for_quality(kdown_quality_t q, bool has_ffmpeg) {
 
 static bool is_na_field(const char *s) {
     if (!s || !*s) return true;
-    return strcmp(s, "NA") == 0 || strcmp(s, "None") == 0 || strcmp(s, "null") == 0;
+    return strcmp(s, "NA") == 0 || strcmp(s, "N/A") == 0 ||
+           strcmp(s, "n/a") == 0 || strcmp(s, "None") == 0 ||
+           strcmp(s, "null") == 0;
 }
 
 static void trim_copy(const char *src, char *dst, size_t cap) {
@@ -530,6 +532,46 @@ static pid_t spawn_with_pipe(char *const argv[], int *out_read_fd) {
     return pid;
 }
 
+/* ---- Cancelled child PID reaper ---- */
+
+#define MAX_CANCELLED_PIDS 64
+static pid_t g_cancelled_pids[MAX_CANCELLED_PIDS];
+static size_t g_cancelled_count = 0;
+
+static pid_t waitpid_eintr(pid_t pid, int *wstatus, int options) {
+    pid_t r;
+    do {
+        r = waitpid(pid, wstatus, options);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+void ytdlp_track_cancelled(pid_t pid) {
+    if (pid <= 0) return;
+    int wst = 0;
+    pid_t r = waitpid_eintr(pid, &wst, WNOHANG);
+    if (r == pid || (r < 0 && errno == ECHILD)) return;
+    if (g_cancelled_count < MAX_CANCELLED_PIDS) {
+        g_cancelled_pids[g_cancelled_count++] = pid;
+    } else {
+        /* Fallback: reap synchronously if table is somehow full */
+        waitpid_eintr(pid, &wst, 0);
+    }
+}
+
+void ytdlp_reap_cancelled(bool drain) {
+    size_t i = 0;
+    while (i < g_cancelled_count) {
+        int wst = 0;
+        pid_t r = waitpid_eintr(g_cancelled_pids[i], &wst, drain ? 0 : WNOHANG);
+        if (r == g_cancelled_pids[i] || (r < 0 && errno == ECHILD)) {
+            g_cancelled_pids[i] = g_cancelled_pids[--g_cancelled_count];
+        } else {
+            i++;
+        }
+    }
+}
+
 /* ---- Non-blocking Probe ---- */
 
 void ytdlp_probe_init(ytdlp_probe_t *p) {
@@ -542,8 +584,7 @@ void ytdlp_probe_cancel(ytdlp_probe_t *p) {
     if (!p) return;
     if (p->pid > 0) {
         kill(-p->pid, SIGTERM);
-        int wst = 0;
-        waitpid(p->pid, &wst, WNOHANG);
+        ytdlp_track_cancelled(p->pid);
         p->pid = 0;
     }
     if (p->pipe_fd >= 0) {
@@ -676,7 +717,11 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
         p->pipe_fd = -1;
         int wstatus = 0;
         if (p->pid > 0) {
-            waitpid(p->pid, &wstatus, WNOHANG);
+            pid_t r = waitpid_eintr(p->pid, &wstatus, WNOHANG);
+            if (r == 0) {
+                /* Pipe reached EOF so child is exiting; reap cleanly to avoid zombies */
+                waitpid_eintr(p->pid, &wstatus, 0);
+            }
             p->pid = 0;
         }
         p->active = false;
@@ -835,12 +880,10 @@ bool ytdlp_dl_poll(kdown_dl_t *dl) {
         int wstatus = 0;
         pid_t r = 0;
         if (dl->pid > 0) {
-            /* Child closed stdout/stderr right before exiting; waitpid non-blocking first,
-             * if not yet exited wait briefly or check status */
-            r = waitpid(dl->pid, &wstatus, WNOHANG);
+            /* Child closed stdout/stderr right before exiting; reap retrying EINTR */
+            r = waitpid_eintr(dl->pid, &wstatus, WNOHANG);
             if (r == 0) {
-                /* Wait synchronously only if pipe already hit EOF (process is exiting) */
-                r = waitpid(dl->pid, &wstatus, 0);
+                r = waitpid_eintr(dl->pid, &wstatus, 0);
             }
             dl->pid = 0;
         }
@@ -871,8 +914,7 @@ void ytdlp_dl_cancel(kdown_dl_t *dl) {
     if (!dl) return;
     if (dl->pid > 0) {
         kill(-dl->pid, SIGTERM);
-        int wst = 0;
-        waitpid(dl->pid, &wst, WNOHANG);
+        ytdlp_track_cancelled(dl->pid);
         dl->pid = 0;
     }
     if (dl->pipe_fd >= 0) {

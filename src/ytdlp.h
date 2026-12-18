@@ -43,4 +43,8 @@ void ytdlp_dl_cancel(kdown_dl_t *dl);
 /* Start queued downloads up to st->max_concurrent; returns count started. */
 int ytdlp_pump_queue(kdown_state_t *st, bool has_ffmpeg);
 
+/* Reap cancelled subprocess PIDs cleanly without stealing active download exit codes */
+void ytdlp_track_cancelled(pid_t pid);
+void ytdlp_reap_cancelled(bool drain);
+
 #endif /* KDOWN_YTDLP_H */
