@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "kdown",
-  "version": "1.1.0",
-  "description": "Send videos and direct file downloads to the kdown download manager (Super+Alt+D / right-click / download intercept).",
+  "version": "1.2.0",
+  "description": "Send videos and direct file downloads to kdown (Super+Alt+D / right-click / optional link watcher).",
   "browser_specific_settings": {
     "gecko": {
       "id": "kdown@kdown.local",
@@ -31,7 +31,8 @@
       "16": "icons/kdown.svg",
       "32": "icons/kdown.svg"
     },
-    "default_title": "Send tab videos to kdown (Super+Alt+D / Alt+Shift+D)"
+    "default_title": "kdown settings & video grab (Super+Alt+D)",
+    "default_popup": "popup.html"
   },
   "commands": {
     "grab-video": {

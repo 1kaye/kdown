@@ -21,6 +21,18 @@
     return name.trim().toLowerCase().endsWith(".torrent");
   }
 
+  function isHtmlName(name) {
+    if (!name || typeof name !== "string") return false;
+    const lower = name.trim().toLowerCase();
+    return lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml");
+  }
+
+  function isHtmlMime(mime) {
+    if (!mime || typeof mime !== "string") return false;
+    const lower = mime.split(";")[0].trim().toLowerCase();
+    return lower === "text/html" || lower === "application/xhtml+xml";
+  }
+
   function isTorrentUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
     const lower = raw.trim().toLowerCase();
@@ -121,6 +133,11 @@
       await browser.storage.local.set({ [STORAGE_KEY_INTERCEPT]: next });
     } catch (_) {
       // Ignore storage quota/permission errors.
+    }
+    try {
+      await browser.contextMenus.update(MENU_INTERCEPT_ID, { checked: next });
+    } catch (_) {
+      // Menu may not be initialized yet.
     }
     return next;
   }
@@ -225,7 +242,9 @@
   }
 
   async function grabTab(tab) {
-    if (!tab || typeof tab.id !== "number") return;
+    if (!tab || typeof tab.id !== "number") {
+      return { ok: false, error: "No active tab" };
+    }
     let url = tab.url || "";
     let title = tab.title || "";
     let media = [];
@@ -239,12 +258,18 @@
       }
     }
 
-    await sendToNative(tab.id, {
+    if (!isSupportedUrl(url)) {
+      flashBadge(tab.id, "!", "#b91c1c");
+      return { ok: false, error: "Only http/https tabs supported" };
+    }
+
+    const ok = await sendToNative(tab.id, {
       url,
       title,
       kind: "media",
       media
     });
+    return ok ? { ok: true } : { ok: false, error: "kdown host unavailable" };
   }
 
   async function handleContentGrab(msg, sender) {
@@ -350,11 +375,13 @@
       return;
     }
 
+    if (isHtmlMime(downloadItem.mime)) return;
+
     const baseName = basenameOf(downloadItem.filename || "");
-    if (isTorrentName(baseName)) return;
+    if (isTorrentName(baseName) || isHtmlName(baseName)) return;
 
     const filename = baseName || extractFilenameFromUrl(url);
-    if (isTorrentName(filename)) return;
+    if (isTorrentName(filename) || isHtmlName(filename)) return;
 
     const ok = await sendToNative(undefined, {
       url,
@@ -384,8 +411,6 @@
 
   browser.runtime.onStartup.addListener(() => rebuildMenus());
 
-  browser.browserAction.onClicked.addListener((tab) => grabTab(tab));
-
   browser.commands.onCommand.addListener(async (command) => {
     if (command !== "grab-video") return;
     const tabs = await browser.tabs.query({ active: true, currentWindow: true });
@@ -395,8 +420,28 @@
   });
 
   browser.runtime.onMessage.addListener((msg, sender) => {
-    if (!msg || msg.type !== "grab") return undefined;
-    return handleContentGrab(msg, sender);
+    if (!msg || typeof msg.type !== "string") return undefined;
+    if (msg.type === "grab") {
+      return handleContentGrab(msg, sender);
+    }
+    if (msg.type === "getState") {
+      return isInterceptEnabled().then((enabled) => ({ interceptDownloads: enabled }));
+    }
+    if (msg.type === "setIntercept") {
+      return setInterceptEnabled(Boolean(msg.enabled)).then((enabled) => {
+        flashBadge(undefined, enabled ? "ON" : "OFF", enabled ? "#15803d" : "#525252");
+        return { interceptDownloads: enabled };
+      });
+    }
+    if (msg.type === "grabActiveTab") {
+      return browser.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
+        if (!tabs || tabs.length === 0) {
+          return { ok: false, error: "No active tab" };
+        }
+        return grabTab(tabs[0]);
+      });
+    }
+    return undefined;
   });
 
   browser.contextMenus.onClicked.addListener((info, tab) => handleContextMenuClick(info, tab));

@@ -13,7 +13,7 @@ No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron, no `libcurl`/`libssl`/`li
 - **Hybrid file + media downloader**:
   - Direct file downloads via non-blocking `curl` subprocesses (`.pdf`, `.iso`, `.zip`, `.tar.gz`, `.docx`, `.epub`, `.png`, `.AppImage`, `.deb`, `.7z`, `.rar`, `.mp3`, `.flac`, etc., or any link sent with `kind: "file"` / `--file`).
   - Video & audio downloads via non-blocking `yt-dlp` subprocesses with picker and `[Best] [1080p] [720p] [480p] [Audio]` quality presets.
-  - Automatic fallback: if a `yt-dlp` probe finds no media on a direct link, `kdown` offers it cleanly as a direct file download.
+  - Safe fallback: if a `yt-dlp` probe finds no media on a direct downloadable file URL, `kdown` offers it as a direct file download (plain HTML webpages are never downloaded as `.html`).
 - **Smart category + custom extension folder routing**:
   - Built-in category folders (`Documents`, `Video`, `Audio`, `Images`, `Archives`, `Programs`, and fallback `Default`), all editable from the in-app **Rules & Privacy** view (`s`) or `~/.config/kdown/config.toml`.
   - Custom per-extension overrides (e.g. `.pdf -> ~/Documents/PDF`, `.iso -> ~/Downloads/ISO`, `.tar.gz -> ~/Downloads/Archives/Tarballs`). Longest suffix wins (`.tar.gz` beats `.gz`), and custom `[extensions]` rules always take precedence over `[categories]`.
@@ -29,7 +29,7 @@ No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron, no `libcurl`/`libssl`/`li
   - **HTTPS-only (`https_only = true`)**: blocks plaintext `http://` URLs and HTTP redirects, strips `Referer`, and never reads browser cookies.
   - Live top-bar privacy badge (`[TOR]` / `[TOR:OFF]` / `[PROXY]` / `[DOH]`).
 - **Minimalist pure-black Wayland UI**: Distraction-free monochrome interface inspired by `kimv`, HiDPI/fractional-scale crisp bitmap rendering, 0.0% idle CPU.
-- **Lightweight Firefox extension**: Event-driven (`persistent: false`), zero idle CPU/RAM, zero cookies/referer sent. Supports `Super+Alt+D` / `Alt+Shift+D` video grab, right-click **"Download with kdown"** on links/media/images, and optional toggleable Firefox download interception.
+- **Lightweight Firefox extension**: Event-driven (`persistent: false`), zero idle CPU/RAM, zero cookies/referer sent. Clicking the toolbar icon opens a pure-black minimalist popup with **Active / Inactive** radio buttons for the link download watcher (never auto-downloading webpages), while right-click **"Download with kdown"** and `Super+Alt+D` / `Alt+Shift+D` (`yt-dlp` video grab) always remain enabled.
 
 ## Dependencies
 
@@ -83,9 +83,10 @@ Alternatively, load `extension/manifest.json` manually in Firefox via `about:deb
 
 | Context | Key | Action |
 |---|---|---|
-| **Firefox** | `Super+Alt+D` | Send active tab & detected page videos to `kdown` |
+| **Firefox** | Toolbar icon | Open popup to toggle Link Watcher (`Active` / `Inactive`) or grab videos |
+| **Firefox** | `Super+Alt+D` | Send active tab & detected page videos to `kdown` (`yt-dlp`) |
 | **Firefox** | `Alt+Shift+D` | Native WebExtension fallback shortcut |
-| **Firefox** | Right-click link / media | **"Download with kdown"** (or automatic download interception) |
+| **Firefox** | Right-click link / media | **"Download with kdown"** (always active even when Link Watcher is off) |
 | **Global** | `Ctrl+V` | Paste URL from clipboard (auto-detects file vs video) |
 | **Global** | `s` | Toggle **Rules & Privacy** settings view |
 | **Global** | `q` / `Ctrl+Q` | Quit (cancels & cleans up active temporary files) |

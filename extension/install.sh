@@ -101,6 +101,8 @@ copy_extension_files() {
   install -m 0644 "$SCRIPT_DIR/manifest.json" "$dest/manifest.json"
   install -m 0644 "$SCRIPT_DIR/background.js" "$dest/background.js"
   install -m 0644 "$SCRIPT_DIR/content.js" "$dest/content.js"
+  install -m 0644 "$SCRIPT_DIR/popup.html" "$dest/popup.html"
+  install -m 0644 "$SCRIPT_DIR/popup.js" "$dest/popup.js"
   install -m 0644 "$SCRIPT_DIR/icons/kdown.svg" "$dest/icons/kdown.svg"
 }
 

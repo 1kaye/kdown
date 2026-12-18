@@ -849,14 +849,17 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
             st->picker_kind = DL_KIND_MEDIA;
             st->mode = MODE_PICKER;
         } else {
-            if (p->last_err[0]) {
-                snprintf(st->probe_err, sizeof(st->probe_err), "%s", p->last_err);
-            } else {
-                snprintf(st->probe_err, sizeof(st->probe_err),
-                         "Not a media page - offering direct file download");
-            }
-            /* Fallback: treat unsupported direct URL cleanly as a direct file download */
-            if (st->probe_url[0]) {
+            /* Only fall back to direct file download if the URL actually looks
+             * like a downloadable file (never offer raw HTML webpages like GitHub). */
+            bool is_direct_file = st->probe_url[0] &&
+                rules_detect_kind(&st->settings, st->probe_url, NULL, NULL) == DL_KIND_FILE;
+            if (is_direct_file) {
+                if (p->last_err[0]) {
+                    snprintf(st->probe_err, sizeof(st->probe_err), "%s", p->last_err);
+                } else {
+                    snprintf(st->probe_err, sizeof(st->probe_err),
+                             "Not a media page - offering direct file download");
+                }
                 kdown_candidate_t filec;
                 memset(&filec, 0, sizeof(filec));
                 snprintf(filec.url, sizeof(filec.url), "%s", st->probe_url);
@@ -880,6 +883,12 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
                 st->picker_kind = DL_KIND_FILE;
                 st->mode = MODE_PICKER;
             } else {
+                if (p->last_err[0]) {
+                    snprintf(st->probe_err, sizeof(st->probe_err), "%s", p->last_err);
+                } else {
+                    snprintf(st->probe_err, sizeof(st->probe_err),
+                             "No videos found on page");
+                }
                 st->mode = MODE_DOWNLOADS;
             }
         }
