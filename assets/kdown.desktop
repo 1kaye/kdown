@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=kdown
+GenericName=Video Downloader
+Comment=Minimalist native Wayland yt-dlp video download manager
+Exec=kdown %u
+Icon=kdown
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false
+StartupWMClass=kdown
+Keywords=video;download;yt-dlp;media;

@@ -1,0 +1,22 @@
+# kdown default configuration
+# Copied automatically to ~/.config/kdown/config.toml on first run.
+
+[options]
+# Directory where downloaded videos and audio files are saved.
+# Supports leading "~/" expansion.
+download_dir = "~/Downloads"
+
+# Default quality preset in the video picker:
+#   "best"  - highest available video + audio
+#   "1080p" - up to 1080p
+#   "720p"  - up to 720p
+#   "480p"  - up to 480p
+#   "audio" - best audio stream only
+default_quality = "best"
+
+# Maximum number of concurrent yt-dlp downloads (1..8).
+max_concurrent = 2
+
+# Use native XDG Desktop Portal folder chooser when changing download_dir.
+# Set to false to always use inline path editing.
+file_dialog = true

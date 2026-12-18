@@ -1,0 +1,14 @@
+# Build artifacts
+build/
+kdown
+*.o
+*.d
+
+# Test binaries in root
+/test_*
+
+# Packaged extensions / editor temp files
+*.xpi
+*.swp
+*~
+.DS_Store
