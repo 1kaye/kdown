@@ -344,21 +344,29 @@ static void begin_edit(kdown_app_t *app, kdown_edit_target_t target, int index,
 
 static void begin_filename_edit(kdown_app_t *app) {
     kdown_state_t *st = &app->st;
-    if (st->picker_kind != DL_KIND_FILE || st->cand_count == 0) return;
+    if (st->mode != MODE_PICKER || st->cand_count == 0) return;
     if (st->edit_target == EDIT_PICKER_NAME) {
         st->edit_anchor = 0;
         st->edit_cursor = strlen(st->edit_buf);
         mark_dirty(app);
         return;
     }
-    const char *cur = st->cands[0].filename[0]
-                      ? st->cands[0].filename : st->cands[0].title;
+    size_t idx = (st->picker_kind == DL_KIND_MEDIA && st->cand_sel < st->cand_count)
+                 ? st->cand_sel : 0;
+    const kdown_candidate_t *cand = &st->cands[idx];
+    const char *cur = cand->filename[0] ? cand->filename : cand->title;
     char stem[KDOWN_MAX_TITLE];
     char ext[KDOWN_MAX_EXT + 2];
-    rules_split_filename_ext(&st->settings, cur, stem, sizeof(stem), ext, sizeof(ext));
-    begin_edit(app, EDIT_PICKER_NAME, 0, "Filename:", stem);
+    if (st->picker_kind == DL_KIND_FILE) {
+        rules_split_filename_ext(&st->settings, cur, stem, sizeof(stem), ext, sizeof(ext));
+    } else {
+        /* For yt-dlp videos, yt-dlp appends the media format extension automatically */
+        snprintf(stem, sizeof(stem), "%s", cur);
+        snprintf(ext, sizeof(ext), ".ext");
+    }
+    begin_edit(app, EDIT_PICKER_NAME, (int)idx, "Filename:", stem);
     snprintf(st->edit_suffix, sizeof(st->edit_suffix), "%s", ext);
-    /* Auto-select stem so typing immediately replaces the filename */
+    /* Auto-select stem so typing immediately replaces the name */
     st->edit_anchor = 0;
     st->edit_cursor = strlen(st->edit_buf);
     mark_dirty(app);
@@ -482,10 +490,13 @@ static void commit_edit(kdown_app_t *app) {
     st->edit_anchor = 0;
 
     switch (target) {
-        case EDIT_PICKER_NAME:
+        case EDIT_PICKER_NAME: {
+            size_t idx = (index >= 0 && (size_t)index < st->cand_count)
+                         ? (size_t)index : 0;
             if (st->cand_count > 0 && *s) {
+                kdown_candidate_t *cand = &st->cands[idx];
                 char combined[KDOWN_MAX_TITLE];
-                if (suffix[0]) {
+                if (st->picker_kind == DL_KIND_FILE && suffix[0]) {
                     size_t suflen = strlen(suffix);
                     bool already_has = (slen > suflen &&
                                         strcasecmp(s + slen - suflen, suffix) == 0);
@@ -500,22 +511,19 @@ static void commit_edit(kdown_app_t *app) {
                 char clean[KDOWN_MAX_TITLE];
                 rules_sanitize_filename(combined, clean, sizeof(clean));
                 if (clean[0]) {
-                    snprintf(st->cands[0].filename, sizeof(st->cands[0].filename),
-                             "%s", clean);
-                    snprintf(st->cands[0].title, sizeof(st->cands[0].title),
-                             "%s", clean);
-                    if (!st->picker_dest_override[0]) {
+                    snprintf(cand->filename, sizeof(cand->filename), "%s", clean);
+                    snprintf(cand->title, sizeof(cand->title), "%s", clean);
+                    if (st->picker_kind == DL_KIND_FILE && !st->picker_dest_override[0]) {
                         rules_resolve_dir(&st->settings, DL_KIND_FILE, QUAL_BEST,
-                                          st->cands[0].filename, st->cands[0].url,
-                                          st->cands[0].dest_dir,
-                                          sizeof(st->cands[0].dest_dir),
-                                          st->cands[0].rule_label,
-                                          sizeof(st->cands[0].rule_label));
+                                          cand->filename, cand->url,
+                                          cand->dest_dir, sizeof(cand->dest_dir),
+                                          cand->rule_label, sizeof(cand->rule_label));
                     }
                     set_status(app, "Filename updated", 2000);
                 }
             }
             break;
+        }
         case EDIT_PICKER_DIR:
             apply_folder_choice(app, PICK_PICKER_OVERRIDE, 0, s);
             break;
@@ -579,7 +587,13 @@ static void start_selected_downloads(kdown_app_t *app) {
         if (c->kind == DL_KIND_FILE) {
             if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) added++;
         } else {
-            if (kdown_state_add_download(st, c->url, c->title, dest, st->quality)) added++;
+            kdown_dl_t *dl = kdown_state_add_download(st, c->url, c->title, dest, st->quality);
+            if (dl) {
+                if (c->filename[0]) {
+                    snprintf(dl->filename, sizeof(dl->filename), "%s", c->filename);
+                }
+                added++;
+            }
         }
     } else {
         for (size_t i = 0; i < st->cand_count; i++) {
@@ -589,7 +603,13 @@ static void start_selected_downloads(kdown_app_t *app) {
             if (c->kind == DL_KIND_FILE) {
                 if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) added++;
             } else {
-                if (kdown_state_add_download(st, c->url, c->title, dest, st->quality)) added++;
+                kdown_dl_t *dl = kdown_state_add_download(st, c->url, c->title, dest, st->quality);
+                if (dl) {
+                    if (c->filename[0]) {
+                        snprintf(dl->filename, sizeof(dl->filename), "%s", c->filename);
+                    }
+                    added++;
+                }
             }
         }
     }
@@ -1166,7 +1186,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             start_selected_downloads(app);
             return;
         }
-        if (st->picker_kind == DL_KIND_FILE && st->cand_count > 0 &&
+        if (st->cand_count > 0 &&
             (sym == XKB_KEY_n || sym == XKB_KEY_N ||
              sym == XKB_KEY_r || sym == XKB_KEY_R ||
              sym == XKB_KEY_F2)) {

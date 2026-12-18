@@ -95,7 +95,7 @@ Alternatively, load `extension/manifest.json` manually in Firefox via `about:deb
 | **Downloads** | `r` | Retry failed / cancelled download |
 | **Downloads** | `Delete` | Remove download from list |
 | **Downloads** | `Shift+C` | Clear finished / cancelled / failed downloads |
-| **Picker / Confirm** | `n` / `r` / `F2` | Rename file before downloading (file confirm view) |
+| **Picker / Confirm** | `n` / `r` / `F2` | Rename file or video before downloading (keeps extension locked) |
 | **Picker / Confirm** | `d` / `Shift+D` | Override destination folder for this download |
 | **Picker (Video)** | `j` / `k` / `Space` / `a` | Navigate & toggle video selection |
 | **Picker (Video)** | `1`–`5` / `←` `→` / `Tab` | Choose quality (`Best`, `1080p`, `720p`, `480p`, `Audio`) |

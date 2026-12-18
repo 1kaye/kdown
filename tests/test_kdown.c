@@ -1137,6 +1137,22 @@ static void test_kbit_headless_ui_and_lint(void) {
     assert(ctx.last_hit.kind == HIT_QUALITY_PILL && ctx.last_hit.index == 2);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_picker_name", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_PICKER_NAME_BTN);
+
+    st.edit_target = EDIT_PICKER_NAME;
+    snprintf(st.edit_buf, sizeof(st.edit_buf), "custom_video");
+    snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".ext");
+    st.edit_anchor = 0;
+    st.edit_cursor = strlen(st.edit_buf);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "edit_picker_name") != NULL);
+    st.edit_target = EDIT_NONE;
+    st.edit_suffix[0] = '\0';
+    st.edit_anchor = 0;
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_download", draw_for_kbit_test, &ctx));
     assert(ctx.last_hit.kind == HIT_DOWNLOAD_BTN);
 

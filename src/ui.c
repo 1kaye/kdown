@@ -423,6 +423,11 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
             int bw = kbit_font_text_width("Folder (d)", sc) + 16 * sc;
             if (bw < w - 2 * L->pad_x) {
                 L->picker_dir_btn = (kbit_rect_t){ w - L->pad_x - bw, by, bw, bh };
+                int nw = kbit_font_text_width("Rename (n)", sc) + 16 * sc;
+                int nx = L->picker_dir_btn.x - 6 * sc - nw;
+                if (nx >= L->pad_x + 40 * sc) {
+                    L->picker_name_btn = (kbit_rect_t){ nx, by, nw, bh };
+                }
             }
         }
         L->cand_list_y = L->pick_dir_y + L->pick_dir_h;
@@ -594,7 +599,7 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
         if (st->picker_kind == DL_KIND_FILE) {
             hint = "Enter download   n rename file   d override folder   Esc cancel";
         } else {
-            hint = "Space toggle   1-5 quality   d folder   Enter download   j/k move   Esc cancel";
+            hint = "Space toggle   1-5 quality   n rename   d folder   Enter download   j/k move   Esc cancel";
         }
     } else if (st->mode == MODE_SETTINGS) {
         hint = "Enter change/toggle   e edit inline   a add rule   x delete rule   j/k move   Esc back";
@@ -1003,11 +1008,18 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
         draw_pill_btn(c, t, r, lbl, st->quality == (kdown_quality_t)i, hov, false);
     }
 
-    /* Slim destination override sub-strip */
+    /* Slim destination / rename sub-strip */
     if (L->pick_dir_h > 0) {
         kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_dir_y, c->w, L->pick_dir_h }, t->bg);
         kbit_draw_hline(c, 0, L->pick_dir_y + L->pick_dir_h - sc, c->w, t->row_sep, sc);
-        if (st->edit_target == EDIT_PICKER_DIR) {
+        if (st->edit_target == EDIT_PICKER_NAME) {
+            kbit_rect_t box = { L->pad_x, L->pick_dir_y + 3 * sc,
+                                c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
+            (void)reg_region(ui, "edit_picker_name", "Name", box, true,
+                             hit, HIT_PICKER_NAME_BTN, 0);
+            draw_inline_input(c, t, box, "Name: ", st->edit_buf,
+                              st->edit_cursor, st->edit_anchor, st->edit_suffix);
+        } else if (st->edit_target == EDIT_PICKER_DIR) {
             kbit_rect_t box = { L->pad_x, L->pick_dir_y + 3 * sc,
                                 c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
             (void)reg_region(ui, "edit_picker_dir", "Folder", box, true,
@@ -1020,10 +1032,16 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
             char dest_line[KDOWN_MAX_PATH + 24];
             shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
             snprintf(dest_line, sizeof(dest_line), "Save to: -> %s", short_dir);
-            int max_w = (L->picker_dir_btn.w > 0 ? L->picker_dir_btn.x : c->w - L->pad_x) -
-                        L->pad_x - 10 * sc;
+            int right_x = L->picker_name_btn.w > 0 ? L->picker_name_btn.x :
+                          (L->picker_dir_btn.w > 0 ? L->picker_dir_btn.x : c->w - L->pad_x);
+            int max_w = right_x - L->pad_x - 10 * sc;
             if (max_w > 0) {
                 kbit_draw_text_clipped(c, L->pad_x, dty, max_w, dest_line, t->text_sec);
+            }
+            if (L->picker_name_btn.w > 0 && st->cand_count > 0) {
+                bool nhov = reg_region(ui, "btn_picker_name", "Rename (n)", L->picker_name_btn,
+                                       false, hit, HIT_PICKER_NAME_BTN, 0) || st->hover_picker_name;
+                draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, nhov, false);
             }
             if (L->picker_dir_btn.w > 0) {
                 bool hov = reg_region(ui, "btn_picker_dir", "Folder (d)", L->picker_dir_btn, false,

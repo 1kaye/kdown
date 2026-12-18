@@ -940,7 +940,27 @@ bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv
     snprintf(home_arg, sizeof(home_arg), "home:%s", dir);
     snprintf(temp_arg, sizeof(temp_arg), "temp:%s", dl->tmp_dir);
 
-    char *argv[28];
+    /* Custom output template when the user renamed the video (escapes '%' for yt-dlp) */
+    char out_tmpl[KDOWN_MAX_TITLE * 2 + 16];
+    out_tmpl[0] = '\0';
+    if (dl->filename[0]) {
+        char safe[KDOWN_MAX_TITLE];
+        rules_sanitize_filename(dl->filename, safe, sizeof(safe));
+        size_t w = 0;
+        for (size_t i = 0; safe[i] && w + 12 < sizeof(out_tmpl); i++) {
+            if (safe[i] == '%') {
+                out_tmpl[w++] = '%';
+                out_tmpl[w++] = '%';
+            } else {
+                out_tmpl[w++] = safe[i];
+            }
+        }
+        if (w > 0) {
+            snprintf(out_tmpl + w, sizeof(out_tmpl) - w, ".%%(ext)s");
+        }
+    }
+
+    char *argv[32];
     int argc = 0;
     argv[argc++] = "yt-dlp";
     argv[argc++] = "--newline";
@@ -954,6 +974,10 @@ bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv
     argv[argc++] = home_arg;
     argv[argc++] = "-P";
     argv[argc++] = temp_arg;
+    if (out_tmpl[0]) {
+        argv[argc++] = "-o";
+        argv[argc++] = out_tmpl;
+    }
     argv[argc++] = "-f";
     argv[argc++] = (char *)fmt;
     if (use_proxy && proxy_buf[0]) {
