@@ -1137,6 +1137,18 @@ static void test_kbit_headless_ui_and_lint(void) {
     assert_no_lint_issues(&t.ui);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_picker_name", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_PICKER_NAME_BTN);
+
+    st.edit_target = EDIT_PICKER_NAME;
+    snprintf(st.edit_buf, sizeof(st.edit_buf), "renamed_report.pdf");
+    st.edit_cursor = strlen(st.edit_buf);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "edit_picker_name") != NULL);
+    st.edit_target = EDIT_NONE;
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_picker_dir", draw_for_kbit_test, &ctx));
     assert(ctx.last_hit.kind == HIT_PICKER_DIR_BTN);
 

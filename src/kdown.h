@@ -92,6 +92,7 @@ typedef enum {
 
 typedef enum {
     EDIT_NONE = 0,
+    EDIT_PICKER_NAME,      /* inline edit of filename in MODE_PICKER (DL_KIND_FILE) */
     EDIT_PICKER_DIR,       /* inline edit of destination folder in MODE_PICKER */
     EDIT_SET_PROXY_URL,    /* inline edit of privacy.proxy_url */
     EDIT_SET_DOH_URL,      /* inline edit of privacy.doh_url */
@@ -216,6 +217,7 @@ typedef struct {
     int hover_quality;      /* -1 when none, else 0..QUAL_COUNT-1 */
     bool hover_dl_btn;
     bool hover_cancel_btn;
+    bool hover_picker_name;
     bool hover_picker_dir;
     int hover_settings_row; /* -1 when none, else 0..kdown_settings_row_count-1 */
     int hover_settings_del; /* -1 when none, else ext_rule index */
@@ -233,6 +235,7 @@ typedef enum {
     HIT_CANCEL_BTN,
     HIT_SETTINGS_ROW,
     HIT_SETTINGS_DEL_BTN,
+    HIT_PICKER_NAME_BTN,
     HIT_PICKER_DIR_BTN
 } kdown_hit_kind_t;
 

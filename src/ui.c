@@ -56,6 +56,8 @@ typedef struct {
     kbit_rect_t qual_pills[QUAL_COUNT];
     int pick_dir_y;
     int pick_dir_h;
+    kbit_rect_t picker_name_btn;
+    kbit_rect_t file_name_box;
     kbit_rect_t picker_dir_btn;
     kbit_rect_t file_dir_box;
     int cand_list_y;
@@ -394,10 +396,23 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
     } else {
         L->cand_list_y = L->pick_hdr_y + L->pick_hdr_h;
         int row_h = FILE_ROW_H * sc;
-        int fy = L->cand_list_y + 12 * sc + 3 * row_h;
         int label_col = 92 * sc;
         int val_x = L->pad_x + label_col;
         int bh = 24 * sc;
+
+        /* Row 0: File name + Rename button */
+        int ny = L->cand_list_y + 12 * sc;
+        int nby = ny + (row_h - bh) / 2;
+        if (ny + row_h <= L->pick_act_y && val_x < w - L->pad_x) {
+            int btn_w = kbit_font_text_width("Rename (n)", sc) + 16 * sc;
+            if (val_x + btn_w <= w - L->pad_x) {
+                L->picker_name_btn = (kbit_rect_t){ w - L->pad_x - btn_w, nby, btn_w, bh };
+            }
+            L->file_name_box = (kbit_rect_t){ val_x, nby, w - L->pad_x - val_x, bh };
+        }
+
+        /* Row 3: Folder + Change button */
+        int fy = L->cand_list_y + 12 * sc + 3 * row_h;
         int by = fy + (row_h - bh) / 2;
         if (fy + row_h <= L->pick_act_y && val_x < w - L->pad_x) {
             int btn_w = kbit_font_text_width("Change (d)", sc) + 16 * sc;
@@ -542,7 +557,7 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
         hint = "Esc cancel";
     } else if (st->mode == MODE_PICKER) {
         if (st->picker_kind == DL_KIND_FILE) {
-            hint = "Enter download   d override folder   Esc cancel";
+            hint = "Enter download   n rename file   d override folder   Esc cancel";
         } else {
             hint = "Space toggle   1-5 quality   d folder   Enter download   j/k move   Esc cancel";
         }
@@ -822,11 +837,35 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
                             (cand->title[0] ? cand->title : cand->url);
         const char *rl = cand->rule_label[0] ? cand->rule_label : "Default";
 
-        /* Rows 0..2: File, URL, Rule */
-        const char *labels[3] = { "File", "URL", "Rule" };
-        const char *vals[3]   = { fname, cand->url, rl };
-        uint32_t cols[3]      = { t->text_pri, t->text_sec, t->text_sec };
-        for (int r = 0; r < 3; r++) {
+        /* Row 0: Editable filename + Rename button */
+        if (y + row_h <= L->pick_act_y) {
+            int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
+            kbit_draw_text(c, L->pad_x, ty, "File", t->text_dim);
+            bool editing = (st->edit_target == EDIT_PICKER_NAME);
+            bool hov = reg_region(ui, editing ? "edit_picker_name" : "btn_picker_name",
+                                  "Rename (n)", L->file_name_box, editing,
+                                  hit, HIT_PICKER_NAME_BTN, 0) || st->hover_picker_name;
+            if (editing) {
+                draw_inline_input(c, t, L->file_name_box, NULL, st->edit_buf, st->edit_cursor);
+            } else {
+                int name_max = val_max;
+                if (L->picker_name_btn.w > 0) {
+                    name_max = L->picker_name_btn.x - val_x - 10 * sc;
+                    draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, hov, false);
+                }
+                if (name_max > 0) {
+                    kbit_draw_text_clipped(c, val_x, ty, name_max, fname, t->text_pri);
+                }
+            }
+            kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
+        }
+        y += row_h;
+
+        /* Rows 1..2: URL, Rule */
+        const char *labels[2] = { "URL", "Rule" };
+        const char *vals[2]   = { cand->url, rl };
+        uint32_t cols[2]      = { t->text_sec, t->text_sec };
+        for (int r = 0; r < 2; r++) {
             if (y + row_h <= L->pick_act_y) {
                 int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
                 kbit_draw_text(c, L->pad_x, ty, labels[r], t->text_dim);
@@ -1130,6 +1169,7 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
 
     int sty = L->set_top_y + (L->set_top_h - KBIT_FONT_H * sc) / 2;
     const char *right_note = (st->edit_target != EDIT_NONE &&
+                              st->edit_target != EDIT_PICKER_NAME &&
                               st->edit_target != EDIT_PICKER_DIR)
                              ? "Enter save  Esc cancel" : "Esc back";
     int rnote_w = kbit_font_text_width(right_note, sc);

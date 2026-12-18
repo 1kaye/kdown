@@ -452,6 +452,27 @@ static void commit_edit(kdown_app_t *app) {
     st->edit_cursor = 0;
 
     switch (target) {
+        case EDIT_PICKER_NAME:
+            if (st->cand_count > 0 && *s) {
+                char clean[KDOWN_MAX_TITLE];
+                rules_sanitize_filename(s, clean, sizeof(clean));
+                if (clean[0]) {
+                    snprintf(st->cands[0].filename, sizeof(st->cands[0].filename),
+                             "%s", clean);
+                    snprintf(st->cands[0].title, sizeof(st->cands[0].title),
+                             "%s", clean);
+                    if (!st->picker_dest_override[0]) {
+                        rules_resolve_dir(&st->settings, DL_KIND_FILE, QUAL_BEST,
+                                          st->cands[0].filename, st->cands[0].url,
+                                          st->cands[0].dest_dir,
+                                          sizeof(st->cands[0].dest_dir),
+                                          st->cands[0].rule_label,
+                                          sizeof(st->cands[0].rule_label));
+                    }
+                    set_status(app, "Filename updated", 2000);
+                }
+            }
+            break;
         case EDIT_PICKER_DIR:
             apply_folder_choice(app, PICK_PICKER_OVERRIDE, 0, s);
             break;
@@ -668,6 +689,13 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
                 mark_dirty(app);
             }
             break;
+        case HIT_PICKER_NAME_BTN:
+            if (st->picker_kind == DL_KIND_FILE && st->cand_count > 0) {
+                const char *cur = st->cands[0].filename[0]
+                                  ? st->cands[0].filename : st->cands[0].title;
+                begin_edit(app, EDIT_PICKER_NAME, 0, "Filename:", cur);
+            }
+            break;
         case HIT_PICKER_DIR_BTN: {
             const char *cur = st->picker_dest_override[0]
                               ? st->picker_dest_override
@@ -678,6 +706,9 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             break;
         }
         case HIT_DOWNLOAD_BTN:
+            if (st->edit_target == EDIT_PICKER_NAME || st->edit_target == EDIT_PICKER_DIR) {
+                commit_edit(app);
+            }
             start_selected_downloads(app);
             break;
         case HIT_CANCEL_BTN:
@@ -959,6 +990,15 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
         }
         if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
             start_selected_downloads(app);
+            return;
+        }
+        if (st->picker_kind == DL_KIND_FILE && st->cand_count > 0 &&
+            (sym == XKB_KEY_n || sym == XKB_KEY_N ||
+             sym == XKB_KEY_r || sym == XKB_KEY_R ||
+             sym == XKB_KEY_F2)) {
+            const char *cur = st->cands[0].filename[0]
+                              ? st->cands[0].filename : st->cands[0].title;
+            begin_edit(app, EDIT_PICKER_NAME, 0, "Filename:", cur);
             return;
         }
         if (sym == XKB_KEY_d || sym == XKB_KEY_D) {
