@@ -1,0 +1,9 @@
+{
+  "name": "kdown",
+  "description": "kdown minimalist Wayland yt-dlp download manager",
+  "path": "@HOST_BIN@",
+  "type": "stdio",
+  "allowed_extensions": [
+    "kdown@kdown.local"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "manifest_version": 2,
+  "name": "kdown",
+  "version": "1.0.0",
+  "description": "Send videos from the current tab to the kdown download manager (Super+Alt+D / Alt+Shift+D).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "kdown@kdown.local",
+      "strict_min_version": "91.0"
+    }
+  },
+  "icons": {
+    "48": "icons/kdown.svg",
+    "96": "icons/kdown.svg"
+  },
+  "permissions": [
+    "activeTab",
+    "nativeMessaging"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ],
+    "persistent": false
+  },
+  "browser_action": {
+    "default_icon": {
+      "16": "icons/kdown.svg",
+      "32": "icons/kdown.svg"
+    },
+    "default_title": "Send tab videos to kdown (Super+Alt+D / Alt+Shift+D)"
+  },
+  "commands": {
+    "grab-video": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "Send current tab and detected videos to kdown"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}
