@@ -12,6 +12,8 @@
 typedef struct {
     char url[KDOWN_MAX_URL];
     char title[KDOWN_MAX_TITLE];
+    char filename[KDOWN_MAX_TITLE];
+    char kind[16]; /* "file", "media", "auto", or "" */
     char media[KDOWN_MAX_EXTRA_MEDIA][KDOWN_MAX_URL];
     size_t media_count;
 } ipc_native_msg_t;

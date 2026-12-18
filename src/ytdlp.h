@@ -29,13 +29,14 @@ bool ytdlp_parse_progress_line(const char *line, kdown_dl_t *dl);
 void ytdlp_probe_init(ytdlp_probe_t *p);
 bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
                        const char *url, const char *page_title,
-                       const char *const *extra_media, size_t extra_count);
+                       const char *const *extra_media, size_t extra_count,
+                       const kdown_privacy_t *priv);
 /* Returns true if UI state changed; sets *finished=true when probe completed. */
 bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished);
 void ytdlp_probe_cancel(ytdlp_probe_t *p);
 
 /* Non-blocking download lifecycle */
-bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg);
+bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv);
 /* Returns true if UI state changed. */
 bool ytdlp_dl_poll(kdown_dl_t *dl);
 void ytdlp_dl_cancel(kdown_dl_t *dl);

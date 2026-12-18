@@ -12,6 +12,7 @@ typedef struct {
     kdown_quality_t default_quality;
     int max_concurrent;
     bool file_dialog;
+    kdown_settings_t settings;
 } kdown_config_t;
 
 void config_default(kdown_config_t *cfg);

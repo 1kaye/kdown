@@ -305,6 +305,10 @@ bool ipc_parse_native_json(const char *json, size_t len, ipc_native_msg_t *out) 
             if (!j_parse_string(&c, out->url, sizeof(out->url))) return false;
         } else if (strcmp(key, "title") == 0 && c.p < c.end && *c.p == '"') {
             if (!j_parse_string(&c, out->title, sizeof(out->title))) return false;
+        } else if (strcmp(key, "filename") == 0 && c.p < c.end && *c.p == '"') {
+            if (!j_parse_string(&c, out->filename, sizeof(out->filename))) return false;
+        } else if (strcmp(key, "kind") == 0 && c.p < c.end && *c.p == '"') {
+            if (!j_parse_string(&c, out->kind, sizeof(out->kind))) return false;
         } else if (strcmp(key, "media") == 0) {
             if (!j_parse_media_array(&c, out)) return false;
         } else {
@@ -355,11 +359,18 @@ static size_t append_sanitized(char *buf, size_t cap, size_t pos, const char *s)
 
 bool ipc_format_add_cmd(const ipc_native_msg_t *msg, char *buf, size_t cap,
                         size_t *out_len) {
-    if (!msg || !buf || cap < 16 || !ytdlp_is_valid_url(msg->url)) return false;
+    if (!msg || !buf || cap < 24 || !ytdlp_is_valid_url(msg->url)) return false;
+    const char *kind = msg->kind[0] ? msg->kind : "auto";
     size_t pos = 0;
-    memcpy(buf, "ADD\t", 4);
-    pos = 4;
+    memcpy(buf, "ADD2\t", 5);
+    pos = 5;
+    pos = append_sanitized(buf, cap, pos, kind);
+    if (pos + 2 >= cap) return false;
+    buf[pos++] = '\t';
     pos = append_sanitized(buf, cap, pos, msg->url);
+    if (pos + 2 >= cap) return false;
+    buf[pos++] = '\t';
+    pos = append_sanitized(buf, cap, pos, msg->filename);
     if (pos + 2 >= cap) return false;
     buf[pos++] = '\t';
     pos = append_sanitized(buf, cap, pos, msg->title);
@@ -389,6 +400,53 @@ bool ipc_parse_line(const char *line, bool *is_raise, ipc_native_msg_t *out_add)
     if (len == 5 && memcmp(line, "RAISE", 5) == 0) {
         if (is_raise) *is_raise = true;
         return true;
+    }
+
+    if (len > 5 && memcmp(line, "ADD2\t", 5) == 0) {
+        if (!out_add) return true;
+        memset(out_add, 0, sizeof(*out_add));
+        const char *p = line + 5;
+        const char *end = line + len;
+        int field = 0;
+
+        while (p <= end) {
+            const char *tab = memchr(p, '\t', (size_t)(end - p));
+            size_t flen = tab ? (size_t)(tab - p) : (size_t)(end - p);
+
+            if (field == 0) {
+                size_t clen = flen < sizeof(out_add->kind) - 1
+                              ? flen : sizeof(out_add->kind) - 1;
+                memcpy(out_add->kind, p, clen);
+                out_add->kind[clen] = '\0';
+            } else if (field == 1) {
+                if (flen >= sizeof(out_add->url)) return false;
+                memcpy(out_add->url, p, flen);
+                out_add->url[flen] = '\0';
+            } else if (field == 2) {
+                size_t clen = flen < sizeof(out_add->filename) - 1
+                              ? flen : sizeof(out_add->filename) - 1;
+                memcpy(out_add->filename, p, clen);
+                out_add->filename[clen] = '\0';
+            } else if (field == 3) {
+                size_t clen = flen < sizeof(out_add->title) - 1
+                              ? flen : sizeof(out_add->title) - 1;
+                memcpy(out_add->title, p, clen);
+                out_add->title[clen] = '\0';
+            } else if (out_add->media_count < KDOWN_MAX_EXTRA_MEDIA &&
+                       flen > 0 && flen < KDOWN_MAX_URL) {
+                char murl[KDOWN_MAX_URL];
+                memcpy(murl, p, flen);
+                murl[flen] = '\0';
+                if (strcmp(murl, out_add->url) != 0) {
+                    add_unique_media(out_add, murl);
+                }
+            }
+
+            field++;
+            if (!tab) break;
+            p = tab + 1;
+        }
+        return ytdlp_is_valid_url(out_add->url);
     }
 
     if (len > 4 && memcmp(line, "ADD\t", 4) == 0) {

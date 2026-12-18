@@ -1,4 +1,7 @@
 #include "ytdlp.h"
+#include "config.h"
+#include "dl.h"
+#include "rules.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -20,20 +23,41 @@ void kdown_state_init(kdown_state_t *st) {
     memset(st, 0, sizeof(*st));
     st->mode = MODE_DOWNLOADS;
     st->quality = QUAL_BEST;
+    st->picker_kind = DL_KIND_MEDIA;
     st->next_dl_id = 1;
     st->max_concurrent = 2;
     st->file_dialog = true;
     st->hover_quality = -1;
+    st->hover_settings_row = -1;
+    st->hover_settings_del = -1;
+    rules_default_settings(&st->settings, getenv("HOME"));
+    snprintf(st->download_dir, sizeof(st->download_dir), "%s",
+             st->settings.cat_dirs[CAT_DEFAULT]);
+}
+
+void kdown_state_set_download_dir(kdown_state_t *st, const char *dir) {
+    if (!st || !dir || !*dir) return;
+    snprintf(st->download_dir, sizeof(st->download_dir), "%s", dir);
+    snprintf(st->settings.cat_dirs[CAT_DEFAULT], KDOWN_MAX_PATH, "%s", dir);
 }
 
 void kdown_state_free(kdown_state_t *st) {
     if (!st) return;
     for (size_t i = 0; i < st->dl_count; i++) {
         if (st->dls[i].status == DL_RUNNING) {
-            ytdlp_dl_cancel(&st->dls[i]);
-        } else if (st->dls[i].pipe_fd >= 0) {
-            close(st->dls[i].pipe_fd);
-            st->dls[i].pipe_fd = -1;
+            dl_cancel_item(&st->dls[i]);
+        } else {
+            if (st->dls[i].pipe_fd >= 0) {
+                close(st->dls[i].pipe_fd);
+                st->dls[i].pipe_fd = -1;
+            }
+            if (st->dls[i].part_path[0]) {
+                dl_cleanup_part_file(&st->dls[i]);
+            }
+            if (st->dls[i].tmp_dir[0]) {
+                dl_rm_rf_temp_dir(st->dls[i].tmp_dir);
+                st->dls[i].tmp_dir[0] = '\0';
+            }
         }
     }
     free(st->cands);
@@ -49,6 +73,7 @@ void kdown_state_clear_candidates(kdown_state_t *st) {
     st->cand_count = 0;
     st->cand_sel = 0;
     st->cand_scroll = 0;
+    st->picker_dest_override[0] = '\0';
 }
 
 bool kdown_state_add_candidate(kdown_state_t *st, const kdown_candidate_t *cand) {
@@ -58,7 +83,6 @@ bool kdown_state_add_candidate(kdown_state_t *st, const kdown_candidate_t *cand)
     /* Deduplicate by URL */
     for (size_t i = 0; i < st->cand_count; i++) {
         if (strcmp(st->cands[i].url, cand->url) == 0) {
-            /* Prefer richer title/duration if existing was fallback */
             if (st->cands[i].source == CAND_SRC_DOM && cand->source == CAND_SRC_YTDLP) {
                 bool was_sel = st->cands[i].selected;
                 st->cands[i] = *cand;
@@ -90,12 +114,8 @@ size_t kdown_state_selected_cand_count(const kdown_state_t *st) {
     return n;
 }
 
-kdown_dl_t *kdown_state_add_download(kdown_state_t *st, const char *url,
-                                     const char *title, const char *dest_dir,
-                                     kdown_quality_t quality) {
-    if (!st || !url || !*url) return NULL;
-    if (st->dl_count >= KDOWN_MAX_DOWNLOADS) return NULL;
-
+static kdown_dl_t *alloc_download_slot(kdown_state_t *st) {
+    if (!st || st->dl_count >= KDOWN_MAX_DOWNLOADS) return NULL;
     if (st->dl_count == st->dl_cap) {
         size_t ncap = st->dl_cap ? st->dl_cap * 2 : 16;
         if (ncap > KDOWN_MAX_DOWNLOADS) ncap = KDOWN_MAX_DOWNLOADS;
@@ -104,12 +124,25 @@ kdown_dl_t *kdown_state_add_download(kdown_state_t *st, const char *url,
         st->dls = n;
         st->dl_cap = ncap;
     }
-
     kdown_dl_t *dl = &st->dls[st->dl_count++];
     memset(dl, 0, sizeof(*dl));
     dl->id = st->next_dl_id++;
     dl->pid = 0;
     dl->pipe_fd = -1;
+    dl->percent = 0.0f;
+    dl->status = DL_QUEUED;
+    return dl;
+}
+
+kdown_dl_t *kdown_state_add_download(kdown_state_t *st, const char *url,
+                                     const char *title, const char *dest_dir,
+                                     kdown_quality_t quality) {
+    if (!st || !url || !*url) return NULL;
+    kdown_dl_t *dl = alloc_download_slot(st);
+    if (!dl) return NULL;
+
+    dl->kind = DL_KIND_MEDIA;
+    dl->quality = quality < QUAL_COUNT ? quality : QUAL_BEST;
     snprintf(dl->url, sizeof(dl->url), "%s", url);
     if (title && *title) {
         snprintf(dl->title, sizeof(dl->title), "%s", title);
@@ -119,21 +152,71 @@ kdown_dl_t *kdown_state_add_download(kdown_state_t *st, const char *url,
     if (dest_dir && *dest_dir) {
         snprintf(dl->dest_dir, sizeof(dl->dest_dir), "%s", dest_dir);
     } else {
-        snprintf(dl->dest_dir, sizeof(dl->dest_dir), "%s", st->download_dir);
+        rules_resolve_dir(&st->settings, DL_KIND_MEDIA, dl->quality, NULL, url,
+                          dl->dest_dir, sizeof(dl->dest_dir),
+                          dl->rule_label, sizeof(dl->rule_label));
     }
-    dl->quality = quality < QUAL_COUNT ? quality : QUAL_BEST;
-    dl->percent = 0.0f;
-    dl->status = DL_QUEUED;
+    if (!dl->rule_label[0]) {
+        snprintf(dl->rule_label, sizeof(dl->rule_label), "%s",
+                 dl->quality == QUAL_AUDIO ? "Audio" : "Video");
+    }
+    return dl;
+}
+
+kdown_dl_t *kdown_state_add_file_download(kdown_state_t *st, const char *url,
+                                          const char *filename, const char *dest_dir,
+                                          const char *rule_label) {
+    if (!st || !url || !*url) return NULL;
+    kdown_dl_t *dl = alloc_download_slot(st);
+    if (!dl) return NULL;
+
+    dl->kind = DL_KIND_FILE;
+    dl->quality = QUAL_BEST;
+    snprintf(dl->url, sizeof(dl->url), "%s", url);
+
+    char safe[KDOWN_MAX_TITLE];
+    if (filename && *filename) {
+        rules_sanitize_filename(filename, safe, sizeof(safe));
+    } else {
+        rules_filename_from_url(url, safe, sizeof(safe));
+    }
+    snprintf(dl->filename, sizeof(dl->filename), "%s", safe);
+    snprintf(dl->title, sizeof(dl->title), "%s", safe);
+
+    char auto_dir[KDOWN_MAX_PATH];
+    char auto_lbl[KDOWN_MAX_RULE_LABEL];
+    rules_resolve_dir(&st->settings, DL_KIND_FILE, QUAL_BEST, safe, url,
+                      auto_dir, sizeof(auto_dir), auto_lbl, sizeof(auto_lbl));
+
+    if (dest_dir && *dest_dir) {
+        snprintf(dl->dest_dir, sizeof(dl->dest_dir), "%s", dest_dir);
+    } else {
+        snprintf(dl->dest_dir, sizeof(dl->dest_dir), "%s", auto_dir);
+    }
+    if (rule_label && *rule_label) {
+        snprintf(dl->rule_label, sizeof(dl->rule_label), "%s", rule_label);
+    } else {
+        snprintf(dl->rule_label, sizeof(dl->rule_label), "%s", auto_lbl);
+    }
     return dl;
 }
 
 void kdown_state_remove_download(kdown_state_t *st, size_t idx) {
     if (!st || idx >= st->dl_count) return;
     if (st->dls[idx].status == DL_RUNNING) {
-        ytdlp_dl_cancel(&st->dls[idx]);
-    } else if (st->dls[idx].pipe_fd >= 0) {
-        close(st->dls[idx].pipe_fd);
-        st->dls[idx].pipe_fd = -1;
+        dl_cancel_item(&st->dls[idx]);
+    } else {
+        if (st->dls[idx].pipe_fd >= 0) {
+            close(st->dls[idx].pipe_fd);
+            st->dls[idx].pipe_fd = -1;
+        }
+        if (st->dls[idx].part_path[0]) {
+            dl_cleanup_part_file(&st->dls[idx]);
+        }
+        if (st->dls[idx].tmp_dir[0]) {
+            dl_rm_rf_temp_dir(st->dls[idx].tmp_dir);
+            st->dls[idx].tmp_dir[0] = '\0';
+        }
     }
     if (idx + 1 < st->dl_count) {
         memmove(&st->dls[idx], &st->dls[idx + 1],
@@ -276,6 +359,7 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
 
     memset(out, 0, sizeof(*out));
     out->source = CAND_SRC_YTDLP;
+    out->kind = DL_KIND_MEDIA;
 
     const char *raw_title = f[0];
     const char *raw_wurl  = (nf > 1) ? f[1] : "";
@@ -284,7 +368,6 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     const char *raw_res   = (nf > 4) ? f[4] : "";
     const char *raw_id    = (nf > 5) ? f[5] : "";
 
-    /* Choose best usable URL */
     const char *chosen_url = NULL;
     if (!is_na_field(raw_wurl) && ytdlp_is_valid_url(raw_wurl)) {
         chosen_url = raw_wurl;
@@ -333,7 +416,7 @@ static bool parse_percent_str(const char *s, float *out_pct) {
 bool ytdlp_parse_progress_line(const char *line, kdown_dl_t *dl) {
     if (!line || !dl) return false;
 
-    /* 1. Our structured progress template:
+    /* 1. Structured progress template:
      * KDOWN_PROG\t<pct>\t<speed>\t<eta>\t<total>\t<total_est>\t<title> */
     const char *prefix = "KDOWN_PROG\t";
     size_t plen = strlen(prefix);
@@ -394,8 +477,7 @@ bool ytdlp_parse_progress_line(const char *line, kdown_dl_t *dl) {
         return changed;
     }
 
-    /* 2. Fallback standard yt-dlp line:
-     * [download]  42.3% of   12.34MiB at    2.10MiB/s ETA 00:04 */
+    /* 2. Fallback standard yt-dlp line */
     if (strncmp(line, "[download]", 10) == 0) {
         const char *p = line + 10;
         while (*p && isspace((unsigned char)*p)) p++;
@@ -500,7 +582,6 @@ static pid_t spawn_with_pipe(char *const argv[], int *out_read_fd) {
     }
 
     if (pid == 0) {
-        /* Child: single-threaded parent -> async-signal-safe */
         setsid();
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
@@ -511,7 +592,6 @@ static pid_t spawn_with_pipe(char *const argv[], int *out_read_fd) {
             if (devnull > STDERR_FILENO) close(devnull);
         }
 
-        /* Make write end blocking in child so stdio writes never EAGAIN */
         int fl = fcntl(pfd[1], F_GETFL, 0);
         if (fl >= 0) fcntl(pfd[1], F_SETFL, fl & ~O_NONBLOCK);
 
@@ -554,7 +634,6 @@ void ytdlp_track_cancelled(pid_t pid) {
     if (g_cancelled_count < MAX_CANCELLED_PIDS) {
         g_cancelled_pids[g_cancelled_count++] = pid;
     } else {
-        /* Fallback: reap synchronously if table is somehow full */
         waitpid_eintr(pid, &wst, 0);
     }
 }
@@ -613,12 +692,24 @@ static void title_from_url(const char *url, char *out, size_t cap) {
 
 bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
                        const char *url, const char *page_title,
-                       const char *const *extra_media, size_t extra_count) {
+                       const char *const *extra_media, size_t extra_count,
+                       const kdown_privacy_t *priv) {
     if (!p || !st || !ytdlp_is_valid_url(url)) return false;
+
+    char proxy_buf[KDOWN_MAX_URL];
+    bool use_proxy = false;
+    char priv_err[KDOWN_MAX_TITLE];
+    if (!dl_privacy_validate(priv, url, proxy_buf, sizeof(proxy_buf),
+                             &use_proxy, priv_err, sizeof(priv_err))) {
+        snprintf(st->probe_err, sizeof(st->probe_err), "%s",
+                 priv_err[0] ? priv_err : "Privacy block");
+        return false;
+    }
 
     ytdlp_probe_cancel(p);
     kdown_state_clear_candidates(st);
     st->probe_err[0] = '\0';
+    st->picker_kind = DL_KIND_MEDIA;
     snprintf(st->probe_url, sizeof(st->probe_url), "%s", url);
     if (page_title && *page_title) {
         snprintf(st->probe_title, sizeof(st->probe_title), "%s", page_title);
@@ -635,17 +726,24 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
         }
     }
 
-    char *argv[] = {
-        "yt-dlp",
-        "--flat-playlist",
-        "--no-warnings",
-        "--no-colors",
-        "--socket-timeout", "15",
-        "--print", "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s",
-        "--",
-        (char *)url,
-        NULL
-    };
+    char *argv[20];
+    int argc = 0;
+    argv[argc++] = "yt-dlp";
+    argv[argc++] = "--flat-playlist";
+    argv[argc++] = "--no-warnings";
+    argv[argc++] = "--no-colors";
+    argv[argc++] = "--no-cookies";
+    argv[argc++] = "--socket-timeout";
+    argv[argc++] = "15";
+    if (use_proxy && proxy_buf[0]) {
+        argv[argc++] = "--proxy";
+        argv[argc++] = proxy_buf;
+    }
+    argv[argc++] = "--print";
+    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s";
+    argv[argc++] = "--";
+    argv[argc++] = (char *)url;
+    argv[argc] = NULL;
 
     int fd = -1;
     pid_t pid = spawn_with_pipe(argv, &fd);
@@ -665,6 +763,9 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
 static void process_probe_line(ytdlp_probe_t *p, kdown_state_t *st, const char *line) {
     kdown_candidate_t cand;
     if (ytdlp_parse_probe_line(line, st->probe_url, &cand)) {
+        rules_resolve_dir(&st->settings, DL_KIND_MEDIA, st->quality, NULL, cand.url,
+                          cand.dest_dir, sizeof(cand.dest_dir),
+                          cand.rule_label, sizeof(cand.rule_label));
         kdown_state_add_candidate(st, &cand);
     } else if (strncmp(line, "ERROR:", 6) == 0) {
         trim_copy(line + 6, p->last_err, sizeof(p->last_err));
@@ -719,7 +820,6 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
         if (p->pid > 0) {
             pid_t r = waitpid_eintr(p->pid, &wstatus, WNOHANG);
             if (r == 0) {
-                /* Pipe reached EOF so child is exiting; reap cleanly to avoid zombies */
                 waitpid_eintr(p->pid, &wstatus, 0);
             }
             p->pid = 0;
@@ -734,38 +834,50 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
             title_from_url(p->extra_urls[i], dom.title, sizeof(dom.title));
             snprintf(dom.format_summary, sizeof(dom.format_summary), "page media");
             dom.source = CAND_SRC_DOM;
+            dom.kind = DL_KIND_MEDIA;
+            rules_resolve_dir(&st->settings, DL_KIND_MEDIA, st->quality, NULL, dom.url,
+                              dom.dest_dir, sizeof(dom.dest_dir),
+                              dom.rule_label, sizeof(dom.rule_label));
             kdown_state_add_candidate(st, &dom);
         }
 
         if (st->cand_count > 0) {
-            /* Pre-select first candidate for instant Enter download */
             st->cands[0].selected = true;
             st->cand_sel = 0;
             st->cand_scroll = 0;
             st->probe_err[0] = '\0';
+            st->picker_kind = DL_KIND_MEDIA;
             st->mode = MODE_PICKER;
         } else {
             if (p->last_err[0]) {
                 snprintf(st->probe_err, sizeof(st->probe_err), "%s", p->last_err);
             } else {
-                snprintf(st->probe_err, sizeof(st->probe_err), "No videos found at URL");
+                snprintf(st->probe_err, sizeof(st->probe_err),
+                         "Not a media page - offering direct file download");
             }
-            /* Also offer direct page URL as fallback candidate if user wants to try anyway */
+            /* Fallback: treat unsupported direct URL cleanly as a direct file download */
             if (st->probe_url[0]) {
-                kdown_candidate_t page;
-                memset(&page, 0, sizeof(page));
-                snprintf(page.url, sizeof(page.url), "%s", st->probe_url);
+                kdown_candidate_t filec;
+                memset(&filec, 0, sizeof(filec));
+                snprintf(filec.url, sizeof(filec.url), "%s", st->probe_url);
+                rules_filename_from_url(st->probe_url, filec.filename, sizeof(filec.filename));
                 if (st->probe_title[0]) {
-                    snprintf(page.title, sizeof(page.title), "%s", st->probe_title);
+                    snprintf(filec.title, sizeof(filec.title), "%s", st->probe_title);
                 } else {
-                    title_from_url(st->probe_url, page.title, sizeof(page.title));
+                    snprintf(filec.title, sizeof(filec.title), "%s", filec.filename);
                 }
-                snprintf(page.format_summary, sizeof(page.format_summary), "direct URL");
-                page.source = CAND_SRC_PAGE;
-                page.selected = true;
-                kdown_state_add_candidate(st, &page);
+                snprintf(filec.format_summary, sizeof(filec.format_summary), "direct file");
+                filec.source = CAND_SRC_FILE;
+                filec.kind = DL_KIND_FILE;
+                filec.selected = true;
+                rules_resolve_dir(&st->settings, DL_KIND_FILE, QUAL_BEST,
+                                  filec.filename, filec.url,
+                                  filec.dest_dir, sizeof(filec.dest_dir),
+                                  filec.rule_label, sizeof(filec.rule_label));
+                kdown_state_add_candidate(st, &filec);
                 st->cand_sel = 0;
                 st->cand_scroll = 0;
+                st->picker_kind = DL_KIND_FILE;
                 st->mode = MODE_PICKER;
             } else {
                 st->mode = MODE_DOWNLOADS;
@@ -781,42 +893,73 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
 
 /* ---- Non-blocking Downloads ---- */
 
-bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg) {
-    if (!dl || !ytdlp_is_valid_url(dl->url)) {
-        if (dl) {
-            dl->status = DL_ERROR;
-            snprintf(dl->err_msg, sizeof(dl->err_msg), "Invalid URL");
-        }
+bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv) {
+    if (!dl) return false;
+
+    char proxy_buf[KDOWN_MAX_URL];
+    bool use_proxy = false;
+    char priv_err[KDOWN_MAX_TITLE];
+    if (!dl_privacy_validate(priv, dl->url, proxy_buf, sizeof(proxy_buf),
+                             &use_proxy, priv_err, sizeof(priv_err))) {
+        dl->status = DL_ERROR;
+        snprintf(dl->err_msg, sizeof(dl->err_msg), "%s",
+                 priv_err[0] ? priv_err : "Privacy validation failed");
         return false;
     }
 
     const char *fmt = ytdlp_format_for_quality(dl->quality, has_ffmpeg);
     const char *dir = dl->dest_dir[0] ? dl->dest_dir : ".";
 
-    /* Ensure destination directory exists */
-    struct stat st_dir;
-    if (stat(dir, &st_dir) != 0) {
-        mkdir(dir, 0755);
+    if (!config_mkdir_p(dir)) {
+        dl->status = DL_ERROR;
+        snprintf(dl->err_msg, sizeof(dl->err_msg), "Cannot create destination folder");
+        return false;
     }
 
-    char *argv[] = {
-        "yt-dlp",
-        "--newline",
-        "--progress",
-        "--no-colors",
-        "--no-playlist",
-        "--progress-template",
-        "download:KDOWN_PROG\t%(progress._percent_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(info.title)s",
-        "-P", (char *)dir,
-        "-f", (char *)fmt,
-        "--",
-        dl->url,
-        NULL
-    };
+    /* Isolated temp directory for zero-garbage cleanup on cancel/error */
+    int tn = snprintf(dl->tmp_dir, sizeof(dl->tmp_dir), "%s/.kdown-tmp-%u",
+                      dir, (unsigned)dl->id);
+    if (tn <= 0 || (size_t)tn >= sizeof(dl->tmp_dir) || !config_mkdir_p(dl->tmp_dir)) {
+        dl->tmp_dir[0] = '\0';
+        dl->status = DL_ERROR;
+        snprintf(dl->err_msg, sizeof(dl->err_msg), "Cannot create temp directory");
+        return false;
+    }
+
+    char home_arg[KDOWN_MAX_PATH + 8];
+    char temp_arg[KDOWN_MAX_PATH + 8];
+    snprintf(home_arg, sizeof(home_arg), "home:%s", dir);
+    snprintf(temp_arg, sizeof(temp_arg), "temp:%s", dl->tmp_dir);
+
+    char *argv[28];
+    int argc = 0;
+    argv[argc++] = "yt-dlp";
+    argv[argc++] = "--newline";
+    argv[argc++] = "--progress";
+    argv[argc++] = "--no-colors";
+    argv[argc++] = "--no-playlist";
+    argv[argc++] = "--no-cookies";
+    argv[argc++] = "--progress-template";
+    argv[argc++] = "download:KDOWN_PROG\t%(progress._percent_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(info.title)s";
+    argv[argc++] = "-P";
+    argv[argc++] = home_arg;
+    argv[argc++] = "-P";
+    argv[argc++] = temp_arg;
+    argv[argc++] = "-f";
+    argv[argc++] = (char *)fmt;
+    if (use_proxy && proxy_buf[0]) {
+        argv[argc++] = "--proxy";
+        argv[argc++] = proxy_buf;
+    }
+    argv[argc++] = "--";
+    argv[argc++] = dl->url;
+    argv[argc] = NULL;
 
     int fd = -1;
     pid_t pid = spawn_with_pipe(argv, &fd);
     if (pid < 0) {
+        dl_rm_rf_temp_dir(dl->tmp_dir);
+        dl->tmp_dir[0] = '\0';
         dl->status = DL_ERROR;
         snprintf(dl->err_msg, sizeof(dl->err_msg), "Failed to spawn yt-dlp");
         return false;
@@ -880,12 +1023,17 @@ bool ytdlp_dl_poll(kdown_dl_t *dl) {
         int wstatus = 0;
         pid_t r = 0;
         if (dl->pid > 0) {
-            /* Child closed stdout/stderr right before exiting; reap retrying EINTR */
             r = waitpid_eintr(dl->pid, &wstatus, WNOHANG);
             if (r == 0) {
                 r = waitpid_eintr(dl->pid, &wstatus, 0);
             }
             dl->pid = 0;
+        }
+
+        /* Zero-garbage guarantee on both done and error */
+        if (dl->tmp_dir[0]) {
+            dl_rm_rf_temp_dir(dl->tmp_dir);
+            dl->tmp_dir[0] = '\0';
         }
 
         if (r > 0 && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
@@ -912,14 +1060,18 @@ bool ytdlp_dl_poll(kdown_dl_t *dl) {
 
 void ytdlp_dl_cancel(kdown_dl_t *dl) {
     if (!dl) return;
-    if (dl->pid > 0) {
-        kill(-dl->pid, SIGTERM);
-        ytdlp_track_cancelled(dl->pid);
-        dl->pid = 0;
-    }
     if (dl->pipe_fd >= 0) {
         close(dl->pipe_fd);
         dl->pipe_fd = -1;
+    }
+    if (dl->pid > 0) {
+        dl_kill_and_reap(dl->pid);
+        dl->pid = 0;
+    }
+    /* Zero-garbage guarantee on cancel */
+    if (dl->tmp_dir[0]) {
+        dl_rm_rf_temp_dir(dl->tmp_dir);
+        dl->tmp_dir[0] = '\0';
     }
     dl->status = DL_CANCELLED;
     dl->speed_str[0] = '\0';
@@ -927,20 +1079,5 @@ void ytdlp_dl_cancel(kdown_dl_t *dl) {
 }
 
 int ytdlp_pump_queue(kdown_state_t *st, bool has_ffmpeg) {
-    if (!st) return 0;
-    int max_c = st->max_concurrent > 0 ? st->max_concurrent : 2;
-    int running = 0;
-    for (size_t i = 0; i < st->dl_count; i++) {
-        if (st->dls[i].status == DL_RUNNING) running++;
-    }
-    int started = 0;
-    for (size_t i = 0; i < st->dl_count && running < max_c; i++) {
-        if (st->dls[i].status == DL_QUEUED) {
-            if (ytdlp_dl_start(&st->dls[i], has_ffmpeg)) {
-                running++;
-                started++;
-            }
-        }
-    }
-    return started;
+    return dl_pump_queue(st, has_ffmpeg);
 }

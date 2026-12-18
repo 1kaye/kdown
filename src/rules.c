@@ -1,0 +1,535 @@
+#include "rules.h"
+#include "config.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+typedef struct {
+    const char *ext;
+    kdown_cat_t cat;
+} ext_cat_entry_t;
+
+/* Built-in category extension mappings (longest suffix match wins). */
+static const ext_cat_entry_t k_builtin_exts[] = {
+    /* Documents */
+    { "pdf",  CAT_DOCUMENTS },
+    { "doc",  CAT_DOCUMENTS },
+    { "docx", CAT_DOCUMENTS },
+    { "odt",  CAT_DOCUMENTS },
+    { "txt",  CAT_DOCUMENTS },
+    { "md",   CAT_DOCUMENTS },
+    { "rtf",  CAT_DOCUMENTS },
+    { "xls",  CAT_DOCUMENTS },
+    { "xlsx", CAT_DOCUMENTS },
+    { "csv",  CAT_DOCUMENTS },
+    { "ppt",  CAT_DOCUMENTS },
+    { "pptx", CAT_DOCUMENTS },
+    { "epub", CAT_DOCUMENTS },
+    { "djvu", CAT_DOCUMENTS },
+    { "odp",  CAT_DOCUMENTS },
+    { "ods",  CAT_DOCUMENTS },
+
+    /* Video */
+    { "mp4",  CAT_VIDEO },
+    { "mkv",  CAT_VIDEO },
+    { "webm", CAT_VIDEO },
+    { "mov",  CAT_VIDEO },
+    { "avi",  CAT_VIDEO },
+    { "flv",  CAT_VIDEO },
+    { "m4v",  CAT_VIDEO },
+    { "ts",   CAT_VIDEO },
+
+    /* Audio */
+    { "mp3",  CAT_AUDIO },
+    { "flac", CAT_AUDIO },
+    { "ogg",  CAT_AUDIO },
+    { "opus", CAT_AUDIO },
+    { "wav",  CAT_AUDIO },
+    { "m4a",  CAT_AUDIO },
+    { "aac",  CAT_AUDIO },
+
+    /* Images */
+    { "png",  CAT_IMAGES },
+    { "jpg",  CAT_IMAGES },
+    { "jpeg", CAT_IMAGES },
+    { "webp", CAT_IMAGES },
+    { "gif",  CAT_IMAGES },
+    { "svg",  CAT_IMAGES },
+    { "avif", CAT_IMAGES },
+    { "bmp",  CAT_IMAGES },
+    { "tiff", CAT_IMAGES },
+    { "ico",  CAT_IMAGES },
+
+    /* Archives (multi-part suffixes included for longest-match) */
+    { "tar.gz",  CAT_ARCHIVES },
+    { "tar.xz",  CAT_ARCHIVES },
+    { "tar.zst", CAT_ARCHIVES },
+    { "tar.bz2", CAT_ARCHIVES },
+    { "tgz",     CAT_ARCHIVES },
+    { "zip",     CAT_ARCHIVES },
+    { "tar",     CAT_ARCHIVES },
+    { "gz",      CAT_ARCHIVES },
+    { "xz",      CAT_ARCHIVES },
+    { "zst",     CAT_ARCHIVES },
+    { "bz2",     CAT_ARCHIVES },
+    { "7z",      CAT_ARCHIVES },
+    { "rar",     CAT_ARCHIVES },
+
+    /* Programs & disk images */
+    { "pkg.tar.zst", CAT_PROGRAMS },
+    { "iso",         CAT_PROGRAMS },
+    { "img",         CAT_PROGRAMS },
+    { "appimage",    CAT_PROGRAMS },
+    { "deb",         CAT_PROGRAMS },
+    { "rpm",         CAT_PROGRAMS },
+    { "exe",         CAT_PROGRAMS },
+    { "msi",         CAT_PROGRAMS },
+    { "dmg",         CAT_PROGRAMS },
+    { "sh",          CAT_PROGRAMS },
+    { "bin",         CAT_PROGRAMS },
+    { "flatpak",     CAT_PROGRAMS },
+};
+
+/* Extensions that are web pages or streaming manifests, never direct files */
+static const char *const k_page_exts[] = {
+    "html", "htm", "xhtml", "php", "asp", "aspx", "jsp", "cgi",
+    "m3u8", "mpd", "ism", "f4m"
+};
+
+/* ---- Label/key/parse helpers declared in kdown.h ---- */
+
+const char *kdown_dl_kind_label(kdown_dl_kind_t kind) {
+    return kind == DL_KIND_FILE ? "FILE" : "MEDIA";
+}
+
+const char *kdown_cat_label(kdown_cat_t cat) {
+    switch (cat) {
+        case CAT_DEFAULT:   return "Default";
+        case CAT_DOCUMENTS: return "Documents";
+        case CAT_VIDEO:     return "Video";
+        case CAT_AUDIO:     return "Audio";
+        case CAT_IMAGES:    return "Images";
+        case CAT_ARCHIVES:  return "Archives";
+        case CAT_PROGRAMS:  return "Programs";
+        default:            return "Default";
+    }
+}
+
+const char *kdown_cat_key(kdown_cat_t cat) {
+    switch (cat) {
+        case CAT_DEFAULT:   return "default";
+        case CAT_DOCUMENTS: return "documents";
+        case CAT_VIDEO:     return "video";
+        case CAT_AUDIO:     return "audio";
+        case CAT_IMAGES:    return "images";
+        case CAT_ARCHIVES:  return "archives";
+        case CAT_PROGRAMS:  return "programs";
+        default:            return "default";
+    }
+}
+
+bool kdown_cat_parse(const char *s, kdown_cat_t *out) {
+    if (!s || !*s || !out) return false;
+    if (strcasecmp(s, "default") == 0)   { *out = CAT_DEFAULT;   return true; }
+    if (strcasecmp(s, "documents") == 0) { *out = CAT_DOCUMENTS; return true; }
+    if (strcasecmp(s, "video") == 0)     { *out = CAT_VIDEO;     return true; }
+    if (strcasecmp(s, "audio") == 0)     { *out = CAT_AUDIO;     return true; }
+    if (strcasecmp(s, "images") == 0)    { *out = CAT_IMAGES;    return true; }
+    if (strcasecmp(s, "archives") == 0)  { *out = CAT_ARCHIVES;  return true; }
+    if (strcasecmp(s, "programs") == 0)  { *out = CAT_PROGRAMS;  return true; }
+    return false;
+}
+
+const char *kdown_privacy_label(kdown_privacy_mode_t m) {
+    switch (m) {
+        case PRIV_TOR:   return "Tor (ISP private)";
+        case PRIV_PROXY: return "SOCKS5h Proxy";
+        case PRIV_DOH:   return "DoH + HTTPS-only";
+        default:         return "Tor (ISP private)";
+    }
+}
+
+const char *kdown_privacy_key(kdown_privacy_mode_t m) {
+    switch (m) {
+        case PRIV_TOR:   return "tor";
+        case PRIV_PROXY: return "proxy";
+        case PRIV_DOH:   return "doh";
+        default:         return "tor";
+    }
+}
+
+bool kdown_privacy_parse(const char *s, kdown_privacy_mode_t *out) {
+    if (!s || !*s || !out) return false;
+    if (strcasecmp(s, "tor") == 0)   { *out = PRIV_TOR;   return true; }
+    if (strcasecmp(s, "proxy") == 0) { *out = PRIV_PROXY; return true; }
+    if (strcasecmp(s, "doh") == 0)   { *out = PRIV_DOH;   return true; }
+    return false;
+}
+
+size_t kdown_settings_row_count(const kdown_state_t *st) {
+    if (!st) return SET_ROW_EXT_BASE + 1;
+    return (size_t)SET_ROW_EXT_BASE + st->settings.ext_rule_count + 1;
+}
+
+/* ---- Default settings ---- */
+
+void rules_default_settings(kdown_settings_t *settings, const char *home) {
+    if (!settings) return;
+    memset(settings, 0, sizeof(*settings));
+
+    settings->privacy.mode = PRIV_TOR;
+    snprintf(settings->privacy.tor_proxy, sizeof(settings->privacy.tor_proxy),
+             "socks5h://127.0.0.1:9050");
+    settings->privacy.proxy_url[0] = '\0';
+    snprintf(settings->privacy.doh_url, sizeof(settings->privacy.doh_url),
+             "https://dns.quad9.net/dns-query");
+    settings->privacy.https_only = true;
+    settings->privacy.strict_privacy = true;
+
+    if (home && *home) {
+        snprintf(settings->cat_dirs[CAT_DEFAULT],   KDOWN_MAX_PATH, "%s/Downloads", home);
+        snprintf(settings->cat_dirs[CAT_DOCUMENTS], KDOWN_MAX_PATH, "%s/Documents", home);
+        snprintf(settings->cat_dirs[CAT_VIDEO],     KDOWN_MAX_PATH, "%s/Videos", home);
+        snprintf(settings->cat_dirs[CAT_AUDIO],     KDOWN_MAX_PATH, "%s/Music", home);
+        snprintf(settings->cat_dirs[CAT_IMAGES],    KDOWN_MAX_PATH, "%s/Pictures", home);
+        snprintf(settings->cat_dirs[CAT_ARCHIVES],  KDOWN_MAX_PATH, "%s/Downloads/Archives", home);
+        snprintf(settings->cat_dirs[CAT_PROGRAMS],  KDOWN_MAX_PATH, "%s/Downloads/Programs", home);
+    } else {
+        for (int i = 0; i < CAT_COUNT; i++) {
+            snprintf(settings->cat_dirs[i], KDOWN_MAX_PATH, ".");
+        }
+    }
+}
+
+/* ---- Extension & filename sanitization ---- */
+
+bool rules_normalize_ext(const char *in, char *out, size_t cap) {
+    if (!in || !out || cap < 2) return false;
+    while (*in && (isspace((unsigned char)*in) || *in == '.')) in++;
+
+    size_t len = strlen(in);
+    while (len > 0 && (isspace((unsigned char)in[len - 1]) || in[len - 1] == '.')) {
+        len--;
+    }
+    if (len == 0 || len >= cap) return false;
+
+    bool prev_dot = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '.') {
+            if (prev_dot) return false; /* Reject ".." */
+            prev_dot = true;
+            out[i] = '.';
+        } else if (isalnum(c) || c == '-' || c == '_') {
+            prev_dot = false;
+            out[i] = (char)tolower(c);
+        } else {
+            return false;
+        }
+    }
+    out[len] = '\0';
+    return true;
+}
+
+void rules_sanitize_filename(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (cap == 1) { out[0] = '\0'; return; }
+
+    if (!in || !*in) {
+        snprintf(out, cap, "download.bin");
+        return;
+    }
+
+    /* Take basename after last '/' or '\\' */
+    const char *base = in;
+    for (const char *p = in; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+
+    /* Skip leading whitespace and leading dots (prevent hidden files or "..") */
+    while (*base && (isspace((unsigned char)*base) || *base == '.')) {
+        base++;
+    }
+
+    size_t w = 0;
+    for (const char *p = base; *p && w + 1 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == 0x7f) continue;
+        if (c == '/' || c == '\\') {
+            out[w++] = '_';
+        } else {
+            out[w++] = (char)c;
+        }
+    }
+
+    /* Trim trailing whitespace and trailing dots */
+    while (w > 0 && (isspace((unsigned char)out[w - 1]) || out[w - 1] == '.')) {
+        w--;
+    }
+    out[w] = '\0';
+
+    /* Strip any remaining ".." runs defensively */
+    char *dd;
+    while ((dd = strstr(out, "..")) != NULL) {
+        dd[0] = '_';
+        dd[1] = '_';
+    }
+
+    if (out[0] == '\0' || strcmp(out, ".") == 0 || strcmp(out, "..") == 0) {
+        snprintf(out, cap, "download.bin");
+    }
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+void rules_filename_from_url(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!url || !*url) {
+        snprintf(out, cap, "download.bin");
+        return;
+    }
+
+    /* Find scheme://host/path */
+    const char *p = strstr(url, "://");
+    if (p) p += 3;
+    else p = url;
+
+    /* Find start of path */
+    const char *path = strchr(p, '/');
+    if (!path) {
+        snprintf(out, cap, "download.bin");
+        return;
+    }
+
+    /* End before '?' or '#' */
+    const char *end = path;
+    while (*end && *end != '?' && *end != '#') end++;
+
+    /* Strip trailing slashes */
+    while (end > path && end[-1] == '/') end--;
+    if (end <= path) {
+        snprintf(out, cap, "download.bin");
+        return;
+    }
+
+    /* Find last '/' before end */
+    const char *seg = end;
+    while (seg > path && seg[-1] != '/') seg--;
+
+    /* Percent-decode segment safely */
+    char decoded[KDOWN_MAX_TITLE];
+    size_t w = 0;
+    for (const char *s = seg; s < end && w + 1 < sizeof(decoded); s++) {
+        if (*s == '%' && s + 2 < end) {
+            int h1 = hex_val(s[1]);
+            int h2 = hex_val(s[2]);
+            if (h1 >= 0 && h2 >= 0) {
+                unsigned char ch = (unsigned char)((h1 << 4) | h2);
+                if (ch >= 0x20 && ch != 0x7f && ch != '/' && ch != '\\') {
+                    decoded[w++] = (char)ch;
+                }
+                s += 2;
+                continue;
+            }
+        }
+        decoded[w++] = *s;
+    }
+    decoded[w] = '\0';
+
+    rules_sanitize_filename(decoded, out, cap);
+}
+
+/* Case-insensitive suffix check: returns true if `name` ends with `.ext`
+ * with at least 1 character before the dot. */
+static bool filename_has_ext(const char *name, const char *ext) {
+    if (!name || !*name || !ext || !*ext) return false;
+    size_t nlen = strlen(name);
+    size_t elen = strlen(ext);
+    if (nlen <= elen + 1) return false;
+    if (name[nlen - elen - 1] != '.') return false;
+    return strcasecmp(name + nlen - elen, ext) == 0;
+}
+
+kdown_cat_t rules_match_builtin_cat(const char *filename) {
+    if (!filename || !*filename) return CAT_DEFAULT;
+    size_t best_len = 0;
+    kdown_cat_t best_cat = CAT_DEFAULT;
+
+    for (size_t i = 0; i < sizeof(k_builtin_exts) / sizeof(k_builtin_exts[0]); i++) {
+        const char *ext = k_builtin_exts[i].ext;
+        size_t elen = strlen(ext);
+        if (elen > best_len && filename_has_ext(filename, ext)) {
+            best_len = elen;
+            best_cat = k_builtin_exts[i].cat;
+        }
+    }
+    return best_cat;
+}
+
+static bool is_page_or_manifest_ext(const char *filename) {
+    if (!filename || !*filename) return false;
+    for (size_t i = 0; i < sizeof(k_page_exts) / sizeof(k_page_exts[0]); i++) {
+        if (filename_has_ext(filename, k_page_exts[i])) return true;
+    }
+    return false;
+}
+
+kdown_dl_kind_t rules_detect_kind(const kdown_settings_t *settings,
+                                  const char *url, const char *filename,
+                                  const char *kind_hint) {
+    if (kind_hint && *kind_hint) {
+        if (strcasecmp(kind_hint, "file") == 0)  return DL_KIND_FILE;
+        if (strcasecmp(kind_hint, "media") == 0) return DL_KIND_MEDIA;
+    }
+
+    char name[KDOWN_MAX_TITLE];
+    if (filename && *filename) {
+        rules_sanitize_filename(filename, name, sizeof(name));
+    } else if (url && *url) {
+        rules_filename_from_url(url, name, sizeof(name));
+        /* If URL had no filename segment (fallback download.bin), don't treat as .bin! */
+        if (strcmp(name, "download.bin") == 0) {
+            /* Check if URL literally ended in download.bin */
+            if (!strstr(url, "download.bin")) {
+                return DL_KIND_MEDIA;
+            }
+        }
+    } else {
+        return DL_KIND_MEDIA;
+    }
+
+    if (is_page_or_manifest_ext(name)) {
+        return DL_KIND_MEDIA;
+    }
+
+    /* Check user's custom extension rules first */
+    if (settings) {
+        for (size_t i = 0; i < settings->ext_rule_count; i++) {
+            if (filename_has_ext(name, settings->ext_rules[i].ext)) {
+                return DL_KIND_FILE;
+            }
+        }
+    }
+
+    /* Check built-in file categories */
+    if (rules_match_builtin_cat(name) != CAT_DEFAULT) {
+        return DL_KIND_FILE;
+    }
+
+    return DL_KIND_MEDIA;
+}
+
+void rules_resolve_dir(const kdown_settings_t *settings,
+                       kdown_dl_kind_t kind, kdown_quality_t quality,
+                       const char *filename, const char *url,
+                       char *out_dir, size_t out_dir_cap,
+                       char *out_label, size_t out_label_cap) {
+    const char *fallback = (settings && settings->cat_dirs[CAT_DEFAULT][0])
+                           ? settings->cat_dirs[CAT_DEFAULT] : ".";
+
+    if (kind == DL_KIND_MEDIA) {
+        kdown_cat_t cat = (quality == QUAL_AUDIO) ? CAT_AUDIO : CAT_VIDEO;
+        const char *dir = (settings && settings->cat_dirs[cat][0])
+                          ? settings->cat_dirs[cat] : fallback;
+        if (out_dir && out_dir_cap > 0) snprintf(out_dir, out_dir_cap, "%s", dir);
+        if (out_label && out_label_cap > 0) {
+            snprintf(out_label, out_label_cap, "%s", kdown_cat_label(cat));
+        }
+        return;
+    }
+
+    /* DL_KIND_FILE: determine effective filename */
+    char name[KDOWN_MAX_TITLE];
+    if (filename && *filename) {
+        rules_sanitize_filename(filename, name, sizeof(name));
+    } else {
+        rules_filename_from_url(url, name, sizeof(name));
+    }
+
+    /* 1. Explicit [extensions] rules ALWAYS beat [categories]; longest suffix wins */
+    if (settings) {
+        size_t best_len = 0;
+        const kdown_ext_rule_t *best_rule = NULL;
+        for (size_t i = 0; i < settings->ext_rule_count; i++) {
+            const kdown_ext_rule_t *r = &settings->ext_rules[i];
+            if (!r->ext[0] || !r->dir[0]) continue;
+            size_t elen = strlen(r->ext);
+            if (elen > best_len && filename_has_ext(name, r->ext)) {
+                best_len = elen;
+                best_rule = r;
+            }
+        }
+        if (best_rule) {
+            if (out_dir && out_dir_cap > 0) {
+                snprintf(out_dir, out_dir_cap, "%s", best_rule->dir);
+            }
+            if (out_label && out_label_cap > 0) {
+                snprintf(out_label, out_label_cap, ".%s rule", best_rule->ext);
+            }
+            return;
+        }
+    }
+
+    /* 2. Built-in category tables (longest suffix wins) */
+    kdown_cat_t cat = rules_match_builtin_cat(name);
+    if (cat != CAT_DEFAULT && settings && settings->cat_dirs[cat][0]) {
+        if (out_dir && out_dir_cap > 0) {
+            snprintf(out_dir, out_dir_cap, "%s", settings->cat_dirs[cat]);
+        }
+        if (out_label && out_label_cap > 0) {
+            snprintf(out_label, out_label_cap, "%s", kdown_cat_label(cat));
+        }
+        return;
+    }
+
+    /* 3. Fallback default download_dir */
+    if (out_dir && out_dir_cap > 0) snprintf(out_dir, out_dir_cap, "%s", fallback);
+    if (out_label && out_label_cap > 0) snprintf(out_label, out_label_cap, "Default");
+}
+
+bool rules_set_ext_rule(kdown_settings_t *settings, const char *ext, const char *dir) {
+    if (!settings || !ext || !dir || !*dir) return false;
+    char norm[KDOWN_MAX_EXT];
+    if (!rules_normalize_ext(ext, norm, sizeof(norm))) return false;
+
+    char expanded[KDOWN_MAX_PATH];
+    config_expand_tilde(dir, expanded, sizeof(expanded));
+    size_t dlen = strlen(expanded);
+    while (dlen > 1 && expanded[dlen - 1] == '/') expanded[--dlen] = '\0';
+    if (!expanded[0]) return false;
+
+    /* Update existing rule if extension already present */
+    for (size_t i = 0; i < settings->ext_rule_count; i++) {
+        if (strcmp(settings->ext_rules[i].ext, norm) == 0) {
+            snprintf(settings->ext_rules[i].dir, sizeof(settings->ext_rules[i].dir),
+                     "%s", expanded);
+            return true;
+        }
+    }
+
+    if (settings->ext_rule_count >= KDOWN_MAX_EXT_RULES) return false;
+    kdown_ext_rule_t *r = &settings->ext_rules[settings->ext_rule_count++];
+    snprintf(r->ext, sizeof(r->ext), "%s", norm);
+    snprintf(r->dir, sizeof(r->dir), "%s", expanded);
+    return true;
+}
+
+bool rules_remove_ext_rule(kdown_settings_t *settings, size_t idx) {
+    if (!settings || idx >= settings->ext_rule_count) return false;
+    if (idx + 1 < settings->ext_rule_count) {
+        memmove(&settings->ext_rules[idx], &settings->ext_rules[idx + 1],
+                (settings->ext_rule_count - idx - 1) * sizeof(settings->ext_rules[0]));
+    }
+    settings->ext_rule_count--;
+    return true;
+}

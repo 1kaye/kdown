@@ -1,4 +1,5 @@
 #include "config.h"
+#include "rules.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -75,11 +76,9 @@ void config_default(kdown_config_t *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     const char *home = getenv("HOME");
-    if (home && *home) {
-        snprintf(cfg->download_dir, sizeof(cfg->download_dir), "%s/Downloads", home);
-    } else {
-        snprintf(cfg->download_dir, sizeof(cfg->download_dir), ".");
-    }
+    rules_default_settings(&cfg->settings, home);
+    snprintf(cfg->download_dir, sizeof(cfg->download_dir), "%s",
+             cfg->settings.cat_dirs[CAT_DEFAULT]);
     cfg->default_quality = QUAL_BEST;
     cfg->max_concurrent = 2;
     cfg->file_dialog = true;
@@ -228,83 +227,115 @@ static bool unquote_toml_str(const char *val, char *out, size_t cap) {
         out[n] = '\0';
         return true;
     }
-    /* Unquoted fallback */
     snprintf(out, cap, "%s", val);
     return true;
 }
 
+static bool parse_toml_bool(const char *val, bool *out) {
+    if (!val || !out) return false;
+    if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0)  { *out = true;  return true; }
+    if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0) { *out = false; return true; }
+    return false;
+}
+
 typedef enum {
-    OPT_STR_PATH,
-    OPT_QUALITY,
-    OPT_INT_CLAMP,
-    OPT_BOOL
-} opt_type_t;
+    SEC_OPTIONS = 0,
+    SEC_PRIVACY,
+    SEC_CATEGORIES,
+    SEC_EXTENSIONS,
+    SEC_OTHER
+} cfg_section_t;
 
-typedef struct {
-    const char *name;
-    opt_type_t type;
-    size_t offset;
-    size_t size;
-    int min_v;
-    int max_v;
-} opt_desc_t;
-
-static const opt_desc_t k_options[] = {
-    { "download_dir",    OPT_STR_PATH,  offsetof(kdown_config_t, download_dir),    KDOWN_MAX_PATH, 0, 0 },
-    { "default_quality", OPT_QUALITY,   offsetof(kdown_config_t, default_quality), sizeof(kdown_quality_t), 0, 0 },
-    { "max_concurrent",  OPT_INT_CLAMP, offsetof(kdown_config_t, max_concurrent),  sizeof(int), 1, 8 },
-    { "file_dialog",     OPT_BOOL,      offsetof(kdown_config_t, file_dialog),     sizeof(bool), 0, 0 },
-};
-
-static void apply_option(kdown_config_t *cfg, const char *key, const char *val) {
-    for (size_t i = 0; i < sizeof(k_options) / sizeof(k_options[0]); i++) {
-        const opt_desc_t *d = &k_options[i];
-        if (strcmp(key, d->name) != 0) continue;
-        char *field = (char *)cfg + d->offset;
-        switch (d->type) {
-            case OPT_STR_PATH: {
-                char unq[KDOWN_MAX_PATH];
-                if (unquote_toml_str(val, unq, sizeof(unq)) && unq[0] != '\0') {
-                    config_expand_tilde(unq, field, d->size);
-                }
-                break;
-            }
-            case OPT_QUALITY: {
-                char unq[KDOWN_MAX_STR];
-                kdown_quality_t q;
-                if (unquote_toml_str(val, unq, sizeof(unq)) && kdown_quality_parse(unq, &q)) {
-                    memcpy(field, &q, sizeof(q));
-                }
-                break;
-            }
-            case OPT_INT_CLAMP: {
-                char *end = NULL;
-                errno = 0;
-                long v = strtol(val, &end, 10);
-                if (end != val && *end == '\0' && errno == 0) {
-                    if (v < d->min_v) v = d->min_v;
-                    if (v > d->max_v) v = d->max_v;
-                    int iv = (int)v;
-                    memcpy(field, &iv, sizeof(iv));
-                }
-                break;
-            }
-            case OPT_BOOL: {
-                bool b;
-                if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0) b = true;
-                else if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0) b = false;
-                else break;
-                memcpy(field, &b, sizeof(b));
-                break;
-            }
+static void apply_options_kv(kdown_config_t *cfg, const char *key, const char *val) {
+    if (strcmp(key, "download_dir") == 0) {
+        char unq[KDOWN_MAX_PATH];
+        if (unquote_toml_str(val, unq, sizeof(unq)) && unq[0] != '\0') {
+            config_expand_tilde(unq, cfg->download_dir, sizeof(cfg->download_dir));
+            snprintf(cfg->settings.cat_dirs[CAT_DEFAULT], KDOWN_MAX_PATH,
+                     "%s", cfg->download_dir);
         }
-        return;
+    } else if (strcmp(key, "default_quality") == 0) {
+        char unq[KDOWN_MAX_STR];
+        kdown_quality_t q;
+        if (unquote_toml_str(val, unq, sizeof(unq)) && kdown_quality_parse(unq, &q)) {
+            cfg->default_quality = q;
+        }
+    } else if (strcmp(key, "max_concurrent") == 0) {
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(val, &end, 10);
+        if (end != val && *end == '\0' && errno == 0) {
+            if (v < 1) v = 1;
+            if (v > 8) v = 8;
+            cfg->max_concurrent = (int)v;
+        }
+    } else if (strcmp(key, "file_dialog") == 0) {
+        bool b = true;
+        if (parse_toml_bool(val, &b)) cfg->file_dialog = b;
     }
+}
+
+static void apply_privacy_kv(kdown_config_t *cfg, const char *key, const char *val) {
+    kdown_privacy_t *p = &cfg->settings.privacy;
+    if (strcmp(key, "mode") == 0) {
+        char unq[KDOWN_MAX_STR];
+        kdown_privacy_mode_t m;
+        if (unquote_toml_str(val, unq, sizeof(unq)) && kdown_privacy_parse(unq, &m)) {
+            p->mode = m;
+        }
+    } else if (strcmp(key, "tor_proxy") == 0) {
+        char unq[KDOWN_MAX_URL];
+        if (unquote_toml_str(val, unq, sizeof(unq)) && unq[0]) {
+            snprintf(p->tor_proxy, sizeof(p->tor_proxy), "%s", unq);
+        }
+    } else if (strcmp(key, "proxy_url") == 0) {
+        char unq[KDOWN_MAX_URL];
+        if (unquote_toml_str(val, unq, sizeof(unq))) {
+            snprintf(p->proxy_url, sizeof(p->proxy_url), "%s", unq);
+        }
+    } else if (strcmp(key, "doh_url") == 0) {
+        char unq[KDOWN_MAX_URL];
+        if (unquote_toml_str(val, unq, sizeof(unq))) {
+            snprintf(p->doh_url, sizeof(p->doh_url), "%s", unq);
+        }
+    } else if (strcmp(key, "https_only") == 0) {
+        bool b = true;
+        if (parse_toml_bool(val, &b)) p->https_only = b;
+    } else if (strcmp(key, "strict_privacy") == 0) {
+        bool b = true;
+        if (parse_toml_bool(val, &b)) p->strict_privacy = b;
+    }
+}
+
+static void apply_categories_kv(kdown_config_t *cfg, const char *key, const char *val) {
+    kdown_cat_t cat;
+    if (!kdown_cat_parse(key, &cat)) return;
+    char unq[KDOWN_MAX_PATH];
+    if (!unquote_toml_str(val, unq, sizeof(unq)) || !unq[0]) return;
+
+    char expanded[KDOWN_MAX_PATH];
+    config_expand_tilde(unq, expanded, sizeof(expanded));
+    size_t len = strlen(expanded);
+    while (len > 1 && expanded[len - 1] == '/') expanded[--len] = '\0';
+    if (!expanded[0]) return;
+
+    snprintf(cfg->settings.cat_dirs[cat], KDOWN_MAX_PATH, "%s", expanded);
+    if (cat == CAT_DEFAULT) {
+        snprintf(cfg->download_dir, sizeof(cfg->download_dir), "%s", expanded);
+    }
+}
+
+static void apply_extensions_kv(kdown_config_t *cfg, const char *key, const char *val) {
+    char unq_key[KDOWN_MAX_EXT];
+    if (!unquote_toml_str(key, unq_key, sizeof(unq_key))) return;
+    char unq_val[KDOWN_MAX_PATH];
+    if (!unquote_toml_str(val, unq_val, sizeof(unq_val)) || !unq_val[0]) return;
+    rules_set_ext_rule(&cfg->settings, unq_key, unq_val);
 }
 
 bool config_parse_buf(const char *buf, size_t len, kdown_config_t *cfg) {
     if (!buf || !cfg) return false;
-    bool in_options = true; /* Accept root-level or [options] keys */
+    cfg_section_t sec = SEC_OPTIONS; /* Accept root-level or [options] keys */
 
     size_t pos = 0;
     char line[2048];
@@ -327,11 +358,21 @@ bool config_parse_buf(const char *buf, size_t len, kdown_config_t *cfg) {
             char *rb = strchr(s, ']');
             if (!rb) continue;
             *rb = '\0';
-            char *sec = trim_ws(s + 1);
-            in_options = (strcmp(sec, "options") == 0 || strcmp(sec, "kdown") == 0);
+            char *sname = trim_ws(s + 1);
+            if (strcmp(sname, "options") == 0 || strcmp(sname, "kdown") == 0) {
+                sec = SEC_OPTIONS;
+            } else if (strcmp(sname, "privacy") == 0) {
+                sec = SEC_PRIVACY;
+            } else if (strcmp(sname, "categories") == 0) {
+                sec = SEC_CATEGORIES;
+            } else if (strcmp(sname, "extensions") == 0) {
+                sec = SEC_EXTENSIONS;
+            } else {
+                sec = SEC_OTHER;
+            }
             continue;
         }
-        if (!in_options) continue;
+        if (sec == SEC_OTHER) continue;
 
         char *eq = strchr(s, '=');
         if (!eq) continue;
@@ -339,7 +380,14 @@ bool config_parse_buf(const char *buf, size_t len, kdown_config_t *cfg) {
         char *key = trim_ws(s);
         char *val = trim_ws(eq + 1);
         if (!*key || !*val) continue;
-        apply_option(cfg, key, val);
+
+        switch (sec) {
+            case SEC_OPTIONS:    apply_options_kv(cfg, key, val); break;
+            case SEC_PRIVACY:    apply_privacy_kv(cfg, key, val); break;
+            case SEC_CATEGORIES: apply_categories_kv(cfg, key, val); break;
+            case SEC_EXTENSIONS: apply_extensions_kv(cfg, key, val); break;
+            default: break;
+        }
     }
     return true;
 }
@@ -391,6 +439,15 @@ static void write_toml_escaped(FILE *f, const char *s) {
     fputc('"', f);
 }
 
+static bool needs_quoted_key(const char *k) {
+    if (!k || !*k) return true;
+    for (; *k; k++) {
+        unsigned char c = (unsigned char)*k;
+        if (!isalnum(c) && c != '_' && c != '-') return true;
+    }
+    return false;
+}
+
 bool config_save_file(const char *path, const kdown_config_t *cfg) {
     if (!path || !*path || !cfg) return false;
     if (!ensure_parent_dir(path)) return false;
@@ -409,6 +466,42 @@ bool config_save_file(const char *path, const kdown_config_t *cfg) {
     fprintf(f, "default_quality = \"%s\"\n", kdown_quality_key(cfg->default_quality));
     fprintf(f, "max_concurrent = %d\n", cfg->max_concurrent);
     fprintf(f, "file_dialog = %s\n", cfg->file_dialog ? "true" : "false");
+
+    const kdown_privacy_t *p = &cfg->settings.privacy;
+    fputs("\n[privacy]\n", f);
+    fprintf(f, "mode = \"%s\"\n", kdown_privacy_key(p->mode));
+    fputs("tor_proxy = ", f);
+    write_toml_escaped(f, p->tor_proxy[0] ? p->tor_proxy : "socks5h://127.0.0.1:9050");
+    fputc('\n', f);
+    fputs("proxy_url = ", f);
+    write_toml_escaped(f, p->proxy_url);
+    fputc('\n', f);
+    fputs("doh_url = ", f);
+    write_toml_escaped(f, p->doh_url);
+    fputc('\n', f);
+    fprintf(f, "https_only = %s\n", p->https_only ? "true" : "false");
+    fprintf(f, "strict_privacy = %s\n", p->strict_privacy ? "true" : "false");
+
+    fputs("\n[categories]\n", f);
+    for (int i = 1; i < CAT_COUNT; i++) {
+        fprintf(f, "%s = ", kdown_cat_key((kdown_cat_t)i));
+        write_toml_escaped(f, cfg->settings.cat_dirs[i]);
+        fputc('\n', f);
+    }
+
+    fputs("\n[extensions]\n", f);
+    for (size_t i = 0; i < cfg->settings.ext_rule_count; i++) {
+        const kdown_ext_rule_t *r = &cfg->settings.ext_rules[i];
+        if (!r->ext[0] || !r->dir[0]) continue;
+        if (needs_quoted_key(r->ext)) {
+            write_toml_escaped(f, r->ext);
+        } else {
+            fputs(r->ext, f);
+        }
+        fputs(" = ", f);
+        write_toml_escaped(f, r->dir);
+        fputc('\n', f);
+    }
 
     bool ok = !ferror(f);
     if (fclose(f) != 0) ok = false;

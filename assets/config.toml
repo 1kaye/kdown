@@ -2,7 +2,7 @@
 # Copied automatically to ~/.config/kdown/config.toml on first run.
 
 [options]
-# Directory where downloaded videos and audio files are saved.
+# Default fallback directory when no category or extension rule matches.
 # Supports leading "~/" expansion.
 download_dir = "~/Downloads"
 
@@ -14,9 +14,49 @@ download_dir = "~/Downloads"
 #   "audio" - best audio stream only
 default_quality = "best"
 
-# Maximum number of concurrent yt-dlp downloads (1..8).
+# Maximum number of concurrent downloads (1..8).
 max_concurrent = 2
 
-# Use native XDG Desktop Portal folder chooser when changing download_dir.
+# Use native XDG Desktop Portal folder chooser when changing folders.
 # Set to false to always use inline path editing.
 file_dialog = true
+
+[privacy]
+# ISP privacy protection mode:
+#   "tor"   - route all downloads and DNS through Tor SOCKS5h (recommended)
+#   "proxy" - route all downloads and DNS through custom proxy_url (socks5h://)
+#   "doh"   - direct HTTPS with DNS-over-HTTPS (hides DNS queries, not IPs)
+mode = "tor"
+
+# Local Tor SOCKS5h endpoint (remote DNS resolution through Tor, zero DNS leak).
+tor_proxy = "socks5h://127.0.0.1:9050"
+
+# Custom SOCKS5h/HTTP proxy URL used when mode = "proxy".
+proxy_url = ""
+
+# DNS-over-HTTPS resolver used by curl in "doh" mode.
+doh_url = "https://dns.quad9.net/dns-query"
+
+# Block plaintext http:// URLs and HTTP redirects (recommended).
+https_only = true
+
+# Fail-closed privacy: in "tor" or "proxy" mode, refuse to fall back to a
+# direct ISP connection if Tor/proxy is unreachable.
+strict_privacy = true
+
+[categories]
+# Automatic folder routing by file category (and yt-dlp video/audio type).
+documents = "~/Documents"
+video = "~/Videos"
+audio = "~/Music"
+images = "~/Pictures"
+archives = "~/Downloads/Archives"
+programs = "~/Downloads/Programs"
+
+[extensions]
+# Custom per-extension folder overrides (always take precedence over [categories];
+# longest suffix wins, e.g. "tar.gz" beats "gz").
+# Examples:
+# pdf = "~/Documents/PDF"
+# iso = "~/Downloads/ISO"
+# "tar.gz" = "~/Downloads/Archives/Tarballs"
