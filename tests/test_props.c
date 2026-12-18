@@ -1,0 +1,394 @@
+#include "config.h"
+#include "ipc.h"
+#include "kdown.h"
+#include "picker.h"
+#include "ui.h"
+#include "ytdlp.h"
+
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+/* Deterministic splitmix64 PRNG */
+static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
+
+static uint64_t rng_next(void) {
+    uint64_t z = (g_rng += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static uint32_t rng_u32(uint32_t bound) {
+    return bound ? (uint32_t)(rng_next() % bound) : 0;
+}
+
+static void fill_rand_bytes(char *buf, size_t len) {
+    static const char alphabet[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        " \t\r\n\"'\\/:;[]{}(),.=+-_%#!~?";
+    for (size_t i = 0; i < len; i++) {
+        if (rng_u32(16) == 0) {
+            buf[i] = (char)(rng_u32(255) + 1);
+        } else {
+            buf[i] = alphabet[rng_u32((uint32_t)(sizeof(alphabet) - 1))];
+        }
+    }
+    buf[len] = '\0';
+}
+
+/* 1. Shadow-model verification of download list & selection invariants */
+static void prop_state_downloads_model(void) {
+    kdown_state_t st;
+    kdown_state_init(&st);
+
+    uint32_t model_ids[KDOWN_MAX_DOWNLOADS];
+    size_t model_count = 0;
+    size_t model_sel = 0;
+    uint32_t next_id = 1;
+
+    for (int step = 0; step < 2000; step++) {
+        uint32_t op = rng_u32(3);
+        if (op == 0 || (op == 1 && model_count == 0)) {
+            char url[64];
+            snprintf(url, sizeof(url), "https://example.com/v/%d", step);
+            kdown_dl_t *dl = kdown_state_add_download(&st, url, "T", "/tmp",
+                                                      (kdown_quality_t)rng_u32(QUAL_COUNT));
+            if (model_count < KDOWN_MAX_DOWNLOADS) {
+                assert(dl != NULL);
+                assert(dl->id == next_id);
+                model_ids[model_count++] = next_id++;
+            } else {
+                assert(dl == NULL);
+            }
+        } else if (op == 1) {
+            size_t idx = rng_u32((uint32_t)model_count);
+            kdown_state_remove_download(&st, idx);
+            if (idx + 1 < model_count) {
+                memmove(&model_ids[idx], &model_ids[idx + 1],
+                        (model_count - idx - 1) * sizeof(uint32_t));
+            }
+            model_count--;
+            if (model_count == 0) {
+                model_sel = 0;
+            } else if (idx < model_sel) {
+                model_sel--;
+            } else if (model_sel >= model_count) {
+                model_sel = model_count - 1;
+            }
+        } else {
+            if (model_count > 0) {
+                size_t ns = rng_u32((uint32_t)model_count);
+                st.dl_sel = ns;
+                model_sel = ns;
+            }
+        }
+
+        assert(st.dl_count == model_count);
+        assert(st.dl_sel == model_sel);
+        if (st.dl_count > 0) assert(st.dl_sel < st.dl_count);
+        for (size_t i = 0; i < model_count; i++) {
+            assert(st.dls[i].id == model_ids[i]);
+        }
+    }
+
+    kdown_state_free(&st);
+}
+
+/* 2. Candidate deduplication & selection count invariants */
+static void prop_candidates_unique(void) {
+    kdown_state_t st;
+    kdown_state_init(&st);
+
+    for (int i = 0; i < 600; i++) {
+        kdown_candidate_t c = {0};
+        uint32_t id = rng_u32(40);
+        snprintf(c.url, sizeof(c.url), "https://example.com/video/%u", id);
+        snprintf(c.title, sizeof(c.title), "Title %u", id);
+        c.source = (kdown_cand_source_t)rng_u32(3);
+        c.selected = (rng_u32(2) == 1);
+        kdown_state_add_candidate(&st, &c);
+
+        /* Verify strict URL uniqueness and exact selected count */
+        size_t sel_check = 0;
+        for (size_t a = 0; a < st.cand_count; a++) {
+            if (st.cands[a].selected) sel_check++;
+            for (size_t b = a + 1; b < st.cand_count; b++) {
+                assert(strcmp(st.cands[a].url, st.cands[b].url) != 0);
+            }
+        }
+        assert(sel_check == kdown_state_selected_cand_count(&st));
+    }
+
+    kdown_state_free(&st);
+}
+
+/* 3. Config TOML fuzzing */
+static void prop_fuzz_config(void) {
+    char buf[512];
+    for (int i = 0; i < 2000; i++) {
+        size_t len = rng_u32(sizeof(buf) - 1);
+        fill_rand_bytes(buf, len);
+        kdown_config_t cfg;
+        config_default(&cfg);
+        assert(config_parse_buf(buf, len, &cfg));
+        assert(cfg.max_concurrent >= 1 && cfg.max_concurrent <= 8);
+        assert(cfg.default_quality < QUAL_COUNT);
+        assert(memchr(cfg.download_dir, '\0', sizeof(cfg.download_dir)) != NULL);
+    }
+}
+
+/* 4. Native messaging JSON fuzzing & round-trip */
+static void prop_fuzz_ipc_json(void) {
+    char buf[512];
+    ipc_native_msg_t msg;
+
+    /* Pure fuzz */
+    for (int i = 0; i < 2500; i++) {
+        size_t len = rng_u32(sizeof(buf) - 1);
+        fill_rand_bytes(buf, len);
+        if (ipc_parse_native_json(buf, len, &msg)) {
+            assert(ytdlp_is_valid_url(msg.url));
+            assert(msg.media_count <= KDOWN_MAX_EXTRA_MEDIA);
+        }
+    }
+
+    /* Valid structured round-trip through JSON -> ADD wire cmd -> parse_line */
+    for (int i = 0; i < 500; i++) {
+        uint32_t mcnt = rng_u32(6);
+        char json[4096];
+        int pos = snprintf(json, sizeof(json),
+                           "{\"url\":\"https://example.com/p/%d\","
+                           "\"title\":\"Video #%d \\\"ok\\\"\",\"media\":[",
+                           i, i);
+        for (uint32_t m = 0; m < mcnt; m++) {
+            pos += snprintf(json + pos, sizeof(json) - (size_t)pos,
+                            "%s\"https://cdn.example.com/m/%d/%u.mp4\"",
+                            m ? "," : "", i, m);
+        }
+        pos += snprintf(json + pos, sizeof(json) - (size_t)pos, "]}");
+
+        assert(ipc_parse_native_json(json, (size_t)pos, &msg));
+        assert(msg.media_count == mcnt);
+
+        char wire[IPC_CLIENT_BUF_SIZE];
+        size_t wlen = 0;
+        assert(ipc_format_add_cmd(&msg, wire, sizeof(wire), &wlen));
+
+        bool is_raise = false;
+        ipc_native_msg_t dec;
+        assert(ipc_parse_line(wire, &is_raise, &dec));
+        assert(!is_raise);
+        assert(strcmp(dec.url, msg.url) == 0);
+        assert(dec.media_count == mcnt);
+    }
+}
+
+/* 5. yt-dlp probe & progress parser fuzzing */
+static void prop_fuzz_ytdlp(void) {
+    char buf[512];
+    kdown_candidate_t cand;
+    kdown_dl_t dl;
+
+    for (int i = 0; i < 2500; i++) {
+        size_t len = rng_u32(sizeof(buf) - 1);
+        fill_rand_bytes(buf, len);
+
+        if (rng_u32(3) == 0 && len + 12 < sizeof(buf)) {
+            memmove(buf + 11, buf, len + 1);
+            memcpy(buf, "KDOWN_ITEM\t", 11);
+        }
+        if (ytdlp_parse_probe_line(buf, "https://example.com/f", &cand)) {
+            assert(ytdlp_is_valid_url(cand.url));
+            assert(cand.title[0] != '\0');
+        }
+
+        memset(&dl, 0, sizeof(dl));
+        if (rng_u32(3) == 0 && len + 12 < sizeof(buf)) {
+            memmove(buf + 11, buf, len + 1);
+            memcpy(buf, "KDOWN_PROG\t", 11);
+        }
+        ytdlp_parse_progress_line(buf, &dl);
+        assert(isfinite(dl.percent));
+        assert(dl.percent >= 0.0f && dl.percent <= 100.0f);
+    }
+}
+
+/* 6. Picker URI decoder fuzzing */
+static void prop_fuzz_picker_uri(void) {
+    char buf[256];
+    char out[KDOWN_MAX_PATH];
+    for (int i = 0; i < 2000; i++) {
+        size_t len = rng_u32(sizeof(buf) - 1);
+        fill_rand_bytes(buf, len);
+        if (rng_u32(2) == 0 && len + 8 < sizeof(buf)) {
+            memmove(buf + 8, buf, len + 1);
+            memcpy(buf, "file:///", 8);
+        }
+        if (picker_decode_uri(buf, out, sizeof(out))) {
+            assert(out[0] != '\0');
+            assert(strcmp(out, "-") != 0);
+        }
+    }
+}
+
+/* 7. Randomized AF_UNIX multi-chunk split-write IPC server test */
+typedef struct {
+    int count;
+    int valid_adds;
+} sock_prop_ctx_t;
+
+static void sock_prop_cb(const char *line, void *user) {
+    sock_prop_ctx_t *ctx = (sock_prop_ctx_t *)user;
+    ctx->count++;
+    bool is_raise = false;
+    ipc_native_msg_t m;
+    if (ipc_parse_line(line, &is_raise, &m) && !is_raise) {
+        ctx->valid_adds++;
+    }
+}
+
+static void prop_ipc_split_writes(void) {
+    char dir[] = "/tmp/kdown-prop-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char spath[96];
+    snprintf(spath, sizeof(spath), "%s/kdown.sock", dir);
+
+    ipc_server_t srv;
+    assert(ipc_server_init(&srv, spath));
+
+    int expected = 0;
+    sock_prop_ctx_t ctx = {0};
+
+    for (int conn = 0; conn < 20; conn++) {
+        int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(cfd >= 0);
+        struct sockaddr_un sa = {0};
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", spath);
+        assert(connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+        ipc_server_accept(&srv);
+
+        int slot = -1;
+        for (int s = 0; s < IPC_MAX_CLIENTS; s++) {
+            if (srv.clients[s].fd >= 0) { slot = s; break; }
+        }
+        assert(slot >= 0);
+
+        char payload[512];
+        int plen = snprintf(payload, sizeof(payload),
+                            "ADD\thttps://example.com/c/%d\tTitle %d\n"
+                            "ADD\thttps://example.com/d/%d\tSecond %d\n",
+                            conn, conn, conn, conn);
+        expected += 2;
+
+        size_t off = 0;
+        while (off < (size_t)plen) {
+            size_t chunk = 1 + rng_u32(17);
+            if (off + chunk > (size_t)plen) chunk = (size_t)plen - off;
+            assert(write(cfd, payload + off, chunk) == (ssize_t)chunk);
+            off += chunk;
+            ipc_server_read_client(&srv, slot, sock_prop_cb, &ctx);
+        }
+        close(cfd);
+        ipc_server_read_client(&srv, slot, sock_prop_cb, &ctx);
+        assert(srv.clients[slot].fd == -1);
+    }
+
+    assert(ctx.count == expected);
+    assert(ctx.valid_adds == expected);
+    ipc_server_close(&srv);
+    rmdir(dir);
+}
+
+/* 8. Randomized UI render & hit-test fuzzing (ASan/UBSan safety) */
+static void prop_fuzz_ui(void) {
+    kdown_state_t st;
+    kdown_state_init(&st);
+    snprintf(st.download_dir, sizeof(st.download_dir), "/home/user/Videos");
+    for (int i = 0; i < 8; i++) {
+        kdown_candidate_t c = {0};
+        snprintf(c.url, sizeof(c.url), "https://example.com/c/%d", i);
+        snprintf(c.title, sizeof(c.title), "Video Candidate #%d", i);
+        snprintf(c.duration, sizeof(c.duration), "0%d:30", i);
+        c.selected = (i & 1) != 0;
+        kdown_state_add_candidate(&st, &c);
+
+        kdown_dl_t *dl = kdown_state_add_download(&st, c.url, c.title,
+                                                  st.download_dir,
+                                                  (kdown_quality_t)(i % QUAL_COUNT));
+        dl->status = (kdown_dl_status_t)(i % 5);
+        dl->percent = (float)(i * 14);
+    }
+
+    uint32_t *px = malloc(900u * 600u * sizeof(uint32_t));
+    assert(px != NULL);
+
+    for (int iter = 0; iter < 80; iter++) {
+        int w = 1 + (int)rng_u32(900);
+        int h = 1 + (int)rng_u32(600);
+        int scale = 1 + (int)rng_u32(3);
+        st.mode = (kdown_mode_t)rng_u32(3);
+        st.dir_editing = (rng_u32(4) == 0);
+        if (st.dir_editing) {
+            snprintf(st.dir_buf, sizeof(st.dir_buf), "/tmp/path_%d", iter);
+            st.dir_cursor = rng_u32((uint32_t)(strlen(st.dir_buf) + 1));
+        }
+        ui_render(px, w, h, w, scale, &st);
+
+        for (int h_i = 0; h_i < 20; h_i++) {
+            int x = (int)rng_u32((uint32_t)(w + 40)) - 20;
+            int y = (int)rng_u32((uint32_t)(h + 40)) - 20;
+            kdown_hit_t hit = ui_hit_test(w, h, scale, &st, x, y);
+            if (hit.kind == HIT_QUALITY_PILL) {
+                assert(hit.index >= 0 && hit.index < QUAL_COUNT);
+            }
+            if (hit.kind == HIT_CAND_ROW) {
+                assert(hit.index >= 0 && (size_t)hit.index < st.cand_count);
+            }
+            if (hit.kind == HIT_DL_ROW) {
+                assert(hit.index >= 0 && (size_t)hit.index < st.dl_count);
+            }
+        }
+        (void)ui_visible_rows(h, scale, st.mode);
+    }
+
+    free(px);
+    kdown_state_free(&st);
+}
+
+int main(void) {
+    const char *seed_env = getenv("SEED");
+    if (seed_env && *seed_env) {
+        g_rng = strtoull(seed_env, NULL, 0);
+    }
+    printf("Running kdown property tests (SEED=0x%llx):\n",
+           (unsigned long long)g_rng);
+
+    prop_state_downloads_model();
+    printf("  [PASS] prop_state_downloads_model\n");
+    prop_candidates_unique();
+    printf("  [PASS] prop_candidates_unique\n");
+    prop_fuzz_config();
+    printf("  [PASS] prop_fuzz_config\n");
+    prop_fuzz_ipc_json();
+    printf("  [PASS] prop_fuzz_ipc_json\n");
+    prop_fuzz_ytdlp();
+    printf("  [PASS] prop_fuzz_ytdlp\n");
+    prop_fuzz_picker_uri();
+    printf("  [PASS] prop_fuzz_picker_uri\n");
+    prop_ipc_split_writes();
+    printf("  [PASS] prop_ipc_split_writes\n");
+    prop_fuzz_ui();
+    printf("  [PASS] prop_fuzz_ui\n");
+
+    printf("All 8 property & fuzz suites passed (0 [XFAIL]).\n");
+    return 0;
+}
