@@ -3,11 +3,70 @@
 
   const HOST_NAME = "kdown";
   const MAX_MEDIA = 32;
+  const MENU_DOWNLOAD_ID = "kdown-download";
+  const MENU_INTERCEPT_ID = "kdown-toggle-intercept";
+  const STORAGE_KEY_INTERCEPT = "interceptDownloads";
+
   const badgeTimers = new Map();
+  let interceptCache = null;
+  let menuSetupPromise = null;
 
   function isHttpUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
     return raw.startsWith("http://") || raw.startsWith("https://");
+  }
+
+  function isTorrentName(name) {
+    if (!name || typeof name !== "string") return false;
+    return name.trim().toLowerCase().endsWith(".torrent");
+  }
+
+  function isTorrentUrl(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    const lower = raw.trim().toLowerCase();
+    if (lower.startsWith("magnet:")) return true;
+    try {
+      const u = new URL(raw);
+      return u.pathname.toLowerCase().endsWith(".torrent");
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSupportedUrl(raw) {
+    return isHttpUrl(raw) && !isTorrentUrl(raw);
+  }
+
+  function sanitizeText(raw, maxLen) {
+    if (!raw || typeof raw !== "string") return "";
+    return raw.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, maxLen);
+  }
+
+  function basenameOf(pathStr) {
+    if (!pathStr || typeof pathStr !== "string") return "";
+    const cleaned = pathStr.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (!cleaned) return "";
+    const slash = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+    const base = slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+    if (!base || base === "." || base === "..") return "";
+    return base.slice(0, 255);
+  }
+
+  function extractFilenameFromUrl(raw) {
+    try {
+      const u = new URL(raw);
+      const segs = u.pathname.split("/").filter(Boolean);
+      if (segs.length === 0) return "";
+      let last = segs[segs.length - 1];
+      try {
+        last = decodeURIComponent(last);
+      } catch (_) {
+        // Keep raw segment if percent-encoding is malformed.
+      }
+      return basenameOf(last);
+    } catch (_) {
+      return "";
+    }
   }
 
   function flashBadge(tabId, text, color) {
@@ -34,7 +93,7 @@
     if (!Array.isArray(rawList)) return out;
     for (let i = 0; i < rawList.length && out.length < MAX_MEDIA; i++) {
       const item = rawList[i];
-      if (isHttpUrl(item) && !seen.has(item)) {
+      if (isSupportedUrl(item) && !seen.has(item)) {
         seen.add(item);
         out.push(item);
       }
@@ -42,27 +101,118 @@
     return out;
   }
 
-  async function sendToNative(tabId, url, title, media) {
-    if (!isHttpUrl(url)) {
-      flashBadge(tabId, "!", "#b91c1c");
-      return;
+  async function isInterceptEnabled() {
+    if (typeof interceptCache === "boolean") return interceptCache;
+    try {
+      const stored = await browser.storage.local.get({
+        [STORAGE_KEY_INTERCEPT]: true
+      });
+      interceptCache = stored[STORAGE_KEY_INTERCEPT] !== false;
+    } catch (_) {
+      interceptCache = true;
     }
+    return interceptCache;
+  }
+
+  async function setInterceptEnabled(enabled) {
+    const next = Boolean(enabled);
+    interceptCache = next;
+    try {
+      await browser.storage.local.set({ [STORAGE_KEY_INTERCEPT]: next });
+    } catch (_) {
+      // Ignore storage quota/permission errors.
+    }
+    return next;
+  }
+
+  function createMenuItem(props) {
+    return new Promise((resolve) => {
+      try {
+        browser.contextMenus.create(props, () => {
+          void browser.runtime.lastError;
+          resolve();
+        });
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
+  async function rebuildMenus() {
+    if (menuSetupPromise) return menuSetupPromise;
+    menuSetupPromise = (async () => {
+      const enabled = await isInterceptEnabled();
+      try {
+        await browser.contextMenus.removeAll();
+      } catch (_) {
+        // Ignore removeAll failures.
+      }
+      await createMenuItem({
+        id: MENU_DOWNLOAD_ID,
+        title: "Download with kdown",
+        contexts: ["link", "video", "audio", "image"]
+      });
+      await createMenuItem({
+        id: MENU_INTERCEPT_ID,
+        title: "Intercept Firefox downloads",
+        type: "checkbox",
+        checked: enabled,
+        contexts: ["browser_action"]
+      });
+    })().finally(() => {
+      menuSetupPromise = null;
+    });
+    return menuSetupPromise;
+  }
+
+  async function ensureMenus() {
+    const enabled = await isInterceptEnabled();
+    try {
+      await browser.contextMenus.update(MENU_INTERCEPT_ID, { checked: enabled });
+    } catch (_) {
+      await rebuildMenus();
+    }
+  }
+
+  /* Privacy: send ONLY url, title, filename, kind, and media[].
+     NEVER send cookies, auth tokens, or Referer headers. */
+  async function sendToNative(tabId, opts) {
+    const url = opts && opts.url;
+    if (!isSupportedUrl(url)) {
+      flashBadge(tabId, "!", "#b91c1c");
+      return false;
+    }
+
+    const kind =
+      opts.kind === "file" || opts.kind === "media" || opts.kind === "auto"
+        ? opts.kind
+        : "auto";
+    const title = sanitizeText(opts.title || "", 512);
+    const filename = basenameOf(opts.filename || "");
+    const media = dedupMedia(url, opts.media);
 
     const payload = {
       url,
-      title: typeof title === "string" ? title.slice(0, 512) : "",
-      media: dedupMedia(url, media)
+      title,
+      kind,
+      media
     };
+    if (filename) {
+      payload.filename = filename;
+    }
 
     try {
       const resp = await browser.runtime.sendNativeMessage(HOST_NAME, payload);
-      if (resp && resp.ok === false) {
-        flashBadge(tabId, "!", "#b91c1c");
-      } else {
+      const ok = Boolean(resp && resp.ok === true);
+      if (ok) {
         flashBadge(tabId, "OK", "#15803d");
+      } else {
+        flashBadge(tabId, "!", "#b91c1c");
       }
+      return ok;
     } catch (_) {
       flashBadge(tabId, "!", "#b91c1c");
+      return false;
     }
   }
 
@@ -89,13 +239,20 @@
       }
     }
 
-    await sendToNative(tab.id, url, title, media);
+    await sendToNative(tab.id, {
+      url,
+      title,
+      kind: "media",
+      media
+    });
   }
 
   async function handleContentGrab(msg, sender) {
     const tab = sender && sender.tab;
     const tabId = tab ? tab.id : undefined;
-    let url = (tab && isHttpUrl(tab.url) ? tab.url : "") || (msg.isTop && isHttpUrl(msg.frameUrl) ? msg.frameUrl : "");
+    let url =
+      (tab && isHttpUrl(tab.url) ? tab.url : "") ||
+      (msg.isTop && isHttpUrl(msg.frameUrl) ? msg.frameUrl : "");
     let title = (tab && tab.title) || (msg.isTop ? msg.title : "") || "";
     const media = [];
 
@@ -127,12 +284,107 @@
       }
     }
 
-    await sendToNative(tabId, url, title, media);
+    await sendToNative(tabId, {
+      url,
+      title,
+      kind: "media",
+      media
+    });
   }
 
-  browser.browserAction.onClicked.addListener((tab) => {
-    grabTab(tab);
-  });
+  async function handleContextMenuClick(info, tab) {
+    if (!info) return;
+
+    if (info.menuItemId === MENU_INTERCEPT_ID) {
+      const enabled = await setInterceptEnabled(Boolean(info.checked));
+      flashBadge(undefined, enabled ? "ON" : "OFF", enabled ? "#15803d" : "#525252");
+      return;
+    }
+
+    if (info.menuItemId !== MENU_DOWNLOAD_ID) return;
+
+    const tabId = tab && typeof tab.id === "number" ? tab.id : undefined;
+    const isMediaElem = info.mediaType === "video" || info.mediaType === "audio";
+    const isImageElem = info.mediaType === "image";
+
+    let url = "";
+    if (isMediaElem || isImageElem) {
+      if (isSupportedUrl(info.srcUrl)) url = info.srcUrl;
+      else if (isSupportedUrl(info.linkUrl)) url = info.linkUrl;
+    } else {
+      if (isSupportedUrl(info.linkUrl)) url = info.linkUrl;
+      else if (isSupportedUrl(info.srcUrl)) url = info.srcUrl;
+    }
+
+    if (!url) {
+      flashBadge(tabId, "!", "#b91c1c");
+      return;
+    }
+
+    const filename = extractFilenameFromUrl(url);
+    const title = info.linkText || filename || (tab && tab.title) || "";
+    const kind = isMediaElem ? "media" : "file";
+
+    await sendToNative(tabId, {
+      url,
+      title,
+      filename,
+      kind,
+      media: []
+    });
+  }
+
+  async function handleDownloadCreated(downloadItem) {
+    if (!downloadItem || typeof downloadItem.id !== "number") return;
+    if (downloadItem.state === "complete" || downloadItem.state === "interrupted") return;
+
+    if (!(await isInterceptEnabled())) return;
+
+    const url = downloadItem.finalUrl || downloadItem.url || "";
+    if (!isSupportedUrl(url)) return;
+
+    if (
+      typeof downloadItem.mime === "string" &&
+      downloadItem.mime.trim().toLowerCase() === "application/x-bittorrent"
+    ) {
+      return;
+    }
+
+    const baseName = basenameOf(downloadItem.filename || "");
+    if (isTorrentName(baseName)) return;
+
+    const filename = baseName || extractFilenameFromUrl(url);
+    if (isTorrentName(filename)) return;
+
+    const ok = await sendToNative(undefined, {
+      url,
+      title: filename || "",
+      filename,
+      kind: "file",
+      media: []
+    });
+
+    /* Only cancel & erase Firefox's download if kdown confirmed {"ok":true}.
+       Otherwise leave Firefox's download untouched (zero broken downloads). */
+    if (ok) {
+      try {
+        await browser.downloads.cancel(downloadItem.id);
+      } catch (_) {
+        // Download may have already finished or been cancelled.
+      }
+      try {
+        await browser.downloads.erase({ id: downloadItem.id });
+      } catch (_) {
+        // Ignore erase errors.
+      }
+    }
+  }
+
+  browser.runtime.onInstalled.addListener(() => rebuildMenus());
+
+  browser.runtime.onStartup.addListener(() => rebuildMenus());
+
+  browser.browserAction.onClicked.addListener((tab) => grabTab(tab));
 
   browser.commands.onCommand.addListener(async (command) => {
     if (command !== "grab-video") return;
@@ -143,7 +395,13 @@
   });
 
   browser.runtime.onMessage.addListener((msg, sender) => {
-    if (!msg || msg.type !== "grab") return;
-    handleContentGrab(msg, sender);
+    if (!msg || msg.type !== "grab") return undefined;
+    return handleContentGrab(msg, sender);
   });
+
+  browser.contextMenus.onClicked.addListener((info, tab) => handleContextMenuClick(info, tab));
+
+  browser.downloads.onCreated.addListener((downloadItem) => handleDownloadCreated(downloadItem));
+
+  ensureMenus();
 })();

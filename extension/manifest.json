@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "kdown",
-  "version": "1.0.0",
-  "description": "Send videos from the current tab to the kdown download manager (Super+Alt+D / Alt+Shift+D).",
+  "version": "1.1.0",
+  "description": "Send videos and direct file downloads to the kdown download manager (Super+Alt+D / right-click / download intercept).",
   "browser_specific_settings": {
     "gecko": {
       "id": "kdown@kdown.local",
@@ -15,7 +15,10 @@
   },
   "permissions": [
     "activeTab",
-    "nativeMessaging"
+    "nativeMessaging",
+    "contextMenus",
+    "downloads",
+    "storage"
   ],
   "background": {
     "scripts": [
