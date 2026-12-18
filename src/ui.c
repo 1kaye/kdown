@@ -180,17 +180,48 @@ static void draw_text_centered(kbit_canvas_t *c, int y, int max_w,
     kbit_draw_text_clipped(c, x, y, max_w, s, rgb);
 }
 
+static int utf8_count_upto(const char *s, size_t byte_pos) {
+    int count = 0;
+    const char *p = s;
+    const char *end = s + byte_pos;
+    while (p < end && *p) {
+        (void)kbit_utf8_next(&p);
+        count++;
+    }
+    return count;
+}
+
 static void draw_inline_input(kbit_canvas_t *c, const kbit_theme_t *t,
                               kbit_rect_t box, const char *prefix,
-                              const char *buf, size_t cursor) {
+                              const char *buf, size_t cursor,
+                              size_t anchor, const char *suffix) {
     if (box.w <= 0 || box.h <= 0) return;
     int sc = c->scale;
-    kbit_draw_rect(c, box, t->input_bg);
-    kbit_draw_rect_outline(c, box, t->input_focus, sc);
+
+    int suf_box_w = 0;
+    if (suffix && suffix[0]) {
+        int want = kbit_font_text_width(suffix, sc) + 14 * sc;
+        if (want < box.w - 48 * sc) {
+            suf_box_w = want;
+        }
+    }
+    kbit_rect_t edit_box = { box.x, box.y, box.w - suf_box_w, box.h };
+
+    kbit_draw_rect(c, edit_box, t->input_bg);
+    kbit_draw_rect_outline(c, edit_box, t->input_focus, sc);
 
     int ty = box.y + (box.h - KBIT_FONT_H * sc) / 2;
-    int ix = box.x + 6 * sc;
-    int avail = box.w - 12 * sc;
+    if (suf_box_w > 0) {
+        kbit_rect_t sbox = { edit_box.x + edit_box.w, box.y, suf_box_w, box.h };
+        kbit_draw_rect(c, sbox, t->pill_bg);
+        kbit_draw_rect_outline(c, sbox, t->hairline, sc);
+        int stw = kbit_font_text_width(suffix, sc);
+        int sx = sbox.x + (sbox.w - stw) / 2;
+        kbit_draw_text(c, sx, ty, suffix, t->text_sec);
+    }
+
+    int ix = edit_box.x + 6 * sc;
+    int avail = edit_box.w - 12 * sc;
     if (avail <= 0) return;
 
     int prefix_w = 0;
@@ -212,28 +243,30 @@ static void draw_inline_input(kbit_canvas_t *c, const kbit_theme_t *t,
     const char *s = buf ? buf : "";
     size_t len = strlen(s);
     size_t cur = cursor <= len ? cursor : len;
+    size_t anc = anchor <= len ? anchor : len;
 
-    int cur_chars = 0;
-    {
-        const char *p = s;
-        const char *end = s + cur;
-        while (p < end && *p) {
-            (void)kbit_utf8_next(&p);
-            cur_chars++;
-        }
-    }
+    int cur_chars = utf8_count_upto(s, cur);
+    int anc_chars = utf8_count_upto(s, anc);
+    int sel_lo = cur_chars < anc_chars ? cur_chars : anc_chars;
+    int sel_hi = cur_chars > anc_chars ? cur_chars : anc_chars;
 
     int skip_chars = (cur_chars >= max_chars) ? (cur_chars - (max_chars - 1)) : 0;
     const char *p = s;
     for (int i = 0; i < skip_chars && *p; i++) (void)kbit_utf8_next(&p);
 
-    kbit_rect_t prev_clip = kbit_canvas_clip(c, (kbit_rect_t){ text_x, box.y, text_w, box.h });
+    kbit_rect_t prev_clip = kbit_canvas_clip(c, (kbit_rect_t){ text_x, edit_box.y, text_w, edit_box.h });
     int drawn = 0;
     int cx = text_x;
     uint32_t cp;
     while (drawn < max_chars && (cp = kbit_utf8_next(&p)) != 0) {
+        int ch_idx = skip_chars + drawn;
+        bool in_sel = (sel_lo < sel_hi && ch_idx >= sel_lo && ch_idx < sel_hi);
+        if (in_sel) {
+            kbit_draw_rect(c, (kbit_rect_t){ cx, ty, adv, KBIT_FONT_H * sc }, t->accent);
+        }
         if (c->px) {
-            kbit_font_draw_glyph(c->px, c->w, c->h, c->stride, cx, ty, cp, t->text_pri, sc);
+            kbit_font_draw_glyph(c->px, c->w, c->h, c->stride, cx, ty, cp,
+                                 in_sel ? t->bg : t->text_pri, sc);
         }
         cx += adv;
         drawn++;
@@ -244,7 +277,7 @@ static void draw_inline_input(kbit_canvas_t *c, const kbit_theme_t *t,
     if (cur_col < 0) cur_col = 0;
     if (cur_col > max_chars) cur_col = max_chars;
     int cur_x = text_x + cur_col * adv;
-    if (cur_x + 2 * sc <= box.x + box.w - 2 * sc) {
+    if (sel_lo == sel_hi && cur_x + 2 * sc <= edit_box.x + edit_box.w - 2 * sc) {
         kbit_draw_rect(c, (kbit_rect_t){ cur_x, ty + sc, 2 * sc, (KBIT_FONT_H - 2) * sc },
                        t->accent);
     }
@@ -549,8 +582,10 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
     }
 
     const char *hint = "";
-    if (st->edit_target != EDIT_NONE) {
-        hint = "Enter save   Esc cancel   Ctrl+U clear";
+    if (st->edit_target == EDIT_PICKER_NAME) {
+        hint = "Type to replace   Ctrl+A select all   Enter save   Esc cancel";
+    } else if (st->edit_target != EDIT_NONE) {
+        hint = "Enter save   Esc cancel   Ctrl+A select all   Ctrl+U clear";
     } else if (st->mode == MODE_DOWNLOADS) {
         hint = "Ctrl+V paste   s settings   x cancel/remove   j/k select   q quit";
     } else if (st->mode == MODE_PROBING) {
@@ -846,7 +881,8 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
                                   "Rename (n)", L->file_name_box, editing,
                                   hit, HIT_PICKER_NAME_BTN, 0) || st->hover_picker_name;
             if (editing) {
-                draw_inline_input(c, t, L->file_name_box, NULL, st->edit_buf, st->edit_cursor);
+                draw_inline_input(c, t, L->file_name_box, NULL, st->edit_buf,
+                                  st->edit_cursor, st->edit_anchor, st->edit_suffix);
             } else {
                 int name_max = val_max;
                 if (L->picker_name_btn.w > 0) {
@@ -884,7 +920,8 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
                                   "Change (d)", L->file_dir_box, editing,
                                   hit, HIT_PICKER_DIR_BTN, 0) || st->hover_picker_dir;
             if (editing) {
-                draw_inline_input(c, t, L->file_dir_box, NULL, st->edit_buf, st->edit_cursor);
+                draw_inline_input(c, t, L->file_dir_box, NULL, st->edit_buf,
+                                  st->edit_cursor, st->edit_anchor, NULL);
             } else {
                 char short_dir[KDOWN_MAX_PATH];
                 char dest_line[KDOWN_MAX_PATH + 8];
@@ -975,7 +1012,8 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
                                 c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
             (void)reg_region(ui, "edit_picker_dir", "Folder", box, true,
                              hit, HIT_PICKER_DIR_BTN, 0);
-            draw_inline_input(c, t, box, "Folder: ", st->edit_buf, st->edit_cursor);
+            draw_inline_input(c, t, box, "Folder: ", st->edit_buf,
+                              st->edit_cursor, st->edit_anchor, NULL);
         } else {
             int dty = L->pick_dir_y + (L->pick_dir_h - KBIT_FONT_H * sc) / 2;
             char short_dir[KDOWN_MAX_PATH];
@@ -1265,7 +1303,8 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                              st->edit_prompt[0] ? st->edit_prompt : "Folder: ");
                 }
                 kbit_rect_t box = { L->pad_x, g.y + 3 * sc, content_r - L->pad_x, g.h - 6 * sc };
-                draw_inline_input(c, t, box, prompt, st->edit_buf, st->edit_cursor);
+                draw_inline_input(c, t, box, prompt, st->edit_buf,
+                                  st->edit_cursor, st->edit_anchor, NULL);
             } else {
                 const char *add_lbl = "[+ Add extension rule]";
                 kbit_draw_text_clipped(c, L->pad_x, ty, content_r - L->pad_x, add_lbl,
@@ -1300,7 +1339,8 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
 
         if (editing && val_w > 24 * sc) {
             kbit_rect_t box = { val_x, g.y + 3 * sc, val_w, g.h - 6 * sc };
-            draw_inline_input(c, t, box, NULL, st->edit_buf, st->edit_cursor);
+            draw_inline_input(c, t, box, NULL, st->edit_buf,
+                              st->edit_cursor, st->edit_anchor, NULL);
         } else if (val_w > 0) {
             char val_buf[KDOWN_MAX_URL + 64];
             uint32_t val_col = t->text_pri;
@@ -1388,7 +1428,8 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                      st->new_ext_pending[0] ? st->new_ext_pending : "ext");
         }
         kbit_rect_t box = { L->pad_x, by + 3 * sc, c->w - 2 * L->pad_x, L->set_row_h - 6 * sc };
-        draw_inline_input(c, t, box, prompt, st->edit_buf, st->edit_cursor);
+        draw_inline_input(c, t, box, prompt, st->edit_buf,
+                          st->edit_cursor, st->edit_anchor, NULL);
     }
 
     int vis = ui_visible_rows(L->bot_y + L->bot_h, sc, MODE_SETTINGS);

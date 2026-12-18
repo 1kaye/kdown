@@ -205,7 +205,9 @@ typedef struct {
     int edit_index;
     char edit_prompt[KDOWN_MAX_STR];
     char edit_buf[KDOWN_MAX_PATH];
+    char edit_suffix[KDOWN_MAX_EXT + 2]; /* locked file extension (e.g. ".pdf") */
     size_t edit_cursor;
+    size_t edit_anchor;                  /* selection anchor (== edit_cursor when none) */
 
     /* Runtime config options */
     int max_concurrent;

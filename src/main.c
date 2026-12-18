@@ -336,6 +336,30 @@ static void begin_edit(kdown_app_t *app, kdown_edit_target_t target, int index,
     snprintf(st->edit_prompt, sizeof(st->edit_prompt), "%s", prompt ? prompt : "");
     snprintf(st->edit_buf, sizeof(st->edit_buf), "%.*s",
              (int)(sizeof(st->edit_buf) - 1), initial ? initial : "");
+    st->edit_suffix[0] = '\0';
+    st->edit_cursor = strlen(st->edit_buf);
+    st->edit_anchor = st->edit_cursor;
+    mark_dirty(app);
+}
+
+static void begin_filename_edit(kdown_app_t *app) {
+    kdown_state_t *st = &app->st;
+    if (st->picker_kind != DL_KIND_FILE || st->cand_count == 0) return;
+    if (st->edit_target == EDIT_PICKER_NAME) {
+        st->edit_anchor = 0;
+        st->edit_cursor = strlen(st->edit_buf);
+        mark_dirty(app);
+        return;
+    }
+    const char *cur = st->cands[0].filename[0]
+                      ? st->cands[0].filename : st->cands[0].title;
+    char stem[KDOWN_MAX_TITLE];
+    char ext[KDOWN_MAX_EXT + 2];
+    rules_split_filename_ext(&st->settings, cur, stem, sizeof(stem), ext, sizeof(ext));
+    begin_edit(app, EDIT_PICKER_NAME, 0, "Filename:", stem);
+    snprintf(st->edit_suffix, sizeof(st->edit_suffix), "%s", ext);
+    /* Auto-select stem so typing immediately replaces the filename */
+    st->edit_anchor = 0;
     st->edit_cursor = strlen(st->edit_buf);
     mark_dirty(app);
 }
@@ -346,7 +370,9 @@ static void cancel_edit(kdown_app_t *app) {
     st->edit_index = 0;
     st->edit_prompt[0] = '\0';
     st->edit_buf[0] = '\0';
+    st->edit_suffix[0] = '\0';
     st->edit_cursor = 0;
+    st->edit_anchor = 0;
     st->new_ext_pending[0] = '\0';
     mark_dirty(app);
 }
@@ -438,7 +464,9 @@ static void commit_edit(kdown_app_t *app) {
     kdown_edit_target_t target = st->edit_target;
     int index = st->edit_index;
     char buf[KDOWN_MAX_PATH];
+    char suffix[KDOWN_MAX_EXT + 2];
     snprintf(buf, sizeof(buf), "%s", st->edit_buf);
+    snprintf(suffix, sizeof(suffix), "%s", st->edit_suffix);
 
     char *s = buf;
     while (*s && isspace((unsigned char)*s)) s++;
@@ -449,13 +477,28 @@ static void commit_edit(kdown_app_t *app) {
     st->edit_index = 0;
     st->edit_prompt[0] = '\0';
     st->edit_buf[0] = '\0';
+    st->edit_suffix[0] = '\0';
     st->edit_cursor = 0;
+    st->edit_anchor = 0;
 
     switch (target) {
         case EDIT_PICKER_NAME:
             if (st->cand_count > 0 && *s) {
+                char combined[KDOWN_MAX_TITLE];
+                if (suffix[0]) {
+                    size_t suflen = strlen(suffix);
+                    bool already_has = (slen > suflen &&
+                                        strcasecmp(s + slen - suflen, suffix) == 0);
+                    if (already_has) {
+                        snprintf(combined, sizeof(combined), "%s", s);
+                    } else {
+                        snprintf(combined, sizeof(combined), "%s%s", s, suffix);
+                    }
+                } else {
+                    snprintf(combined, sizeof(combined), "%s", s);
+                }
                 char clean[KDOWN_MAX_TITLE];
-                rules_sanitize_filename(s, clean, sizeof(clean));
+                rules_sanitize_filename(combined, clean, sizeof(clean));
                 if (clean[0]) {
                     snprintf(st->cands[0].filename, sizeof(st->cands[0].filename),
                              "%s", clean);
@@ -690,11 +733,7 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             }
             break;
         case HIT_PICKER_NAME_BTN:
-            if (st->picker_kind == DL_KIND_FILE && st->cand_count > 0) {
-                const char *cur = st->cands[0].filename[0]
-                                  ? st->cands[0].filename : st->cands[0].title;
-                begin_edit(app, EDIT_PICKER_NAME, 0, "Filename:", cur);
-            }
+            begin_filename_edit(app);
             break;
         case HIT_PICKER_DIR_BTN: {
             const char *cur = st->picker_dest_override[0]
@@ -780,10 +819,40 @@ static void draw_kdown_ui(kbit_ui_t *ui, void *user) {
 
 /* ---- Wayland Input Callbacks ---- */
 
+static size_t utf8_prev_pos(const char *s, size_t pos) {
+    if (pos == 0) return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)s[pos] & 0xC0u) == 0x80u) pos--;
+    return pos;
+}
+
+static size_t utf8_next_pos(const char *s, size_t len, size_t pos) {
+    if (pos >= len) return len;
+    pos++;
+    while (pos < len && ((unsigned char)s[pos] & 0xC0u) == 0x80u) pos++;
+    return pos;
+}
+
+static bool edit_delete_selection(kdown_state_t *st) {
+    size_t len = strlen(st->edit_buf);
+    if (st->edit_cursor > len) st->edit_cursor = len;
+    if (st->edit_anchor > len) st->edit_anchor = len;
+    if (st->edit_anchor == st->edit_cursor) return false;
+    size_t lo = st->edit_anchor < st->edit_cursor ? st->edit_anchor : st->edit_cursor;
+    size_t hi = st->edit_anchor > st->edit_cursor ? st->edit_anchor : st->edit_cursor;
+    memmove(st->edit_buf + lo, st->edit_buf + hi, len - hi + 1);
+    st->edit_cursor = lo;
+    st->edit_anchor = lo;
+    return true;
+}
+
 static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const char *utf8) {
     kdown_state_t *st = &app->st;
     size_t len = strlen(st->edit_buf);
     if (st->edit_cursor > len) st->edit_cursor = len;
+    if (st->edit_anchor > len) st->edit_anchor = len;
+    bool ctrl = (mods & KBIT_MOD_CTRL) != 0;
+    bool shift = (mods & KBIT_MOD_SHIFT) != 0;
 
     if (sym == XKB_KEY_Escape) {
         cancel_edit(app);
@@ -793,52 +862,152 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
         commit_edit(app);
         return;
     }
-    if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
-        st->edit_buf[0] = '\0';
-        st->edit_cursor = 0;
+    if (ctrl && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
+        st->edit_anchor = 0;
+        st->edit_cursor = len;
         mark_dirty(app);
         return;
     }
-    if (sym == XKB_KEY_BackSpace) {
-        if (st->edit_cursor > 0) {
-            memmove(st->edit_buf + st->edit_cursor - 1,
-                    st->edit_buf + st->edit_cursor,
+    if (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X)) {
+        size_t lo = (st->edit_anchor != st->edit_cursor)
+                    ? (st->edit_anchor < st->edit_cursor ? st->edit_anchor : st->edit_cursor)
+                    : 0;
+        size_t hi = (st->edit_anchor != st->edit_cursor)
+                    ? (st->edit_anchor > st->edit_cursor ? st->edit_anchor : st->edit_cursor)
+                    : len;
+        if (hi > lo && app->wl) {
+            char clip[KDOWN_MAX_PATH];
+            size_t clen = hi - lo;
+            if (clen >= sizeof(clip)) clen = sizeof(clip) - 1;
+            memcpy(clip, st->edit_buf + lo, clen);
+            clip[clen] = '\0';
+            kbit_wl_clipboard_write(app->wl, clip);
+        }
+        if (sym == XKB_KEY_x || sym == XKB_KEY_X) {
+            if (!edit_delete_selection(st)) {
+                st->edit_buf[0] = '\0';
+                st->edit_cursor = 0;
+                st->edit_anchor = 0;
+            }
+            mark_dirty(app);
+        }
+        return;
+    }
+    if (ctrl && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
+        char clip[KDOWN_MAX_PATH];
+        size_t clen = 0;
+        if (app->wl && kbit_wl_clipboard_read(app->wl, clip, sizeof(clip), &clen) && clen > 0) {
+            char clean[KDOWN_MAX_PATH];
+            size_t w = 0;
+            for (size_t i = 0; i < clen && w + 1 < sizeof(clean); i++) {
+                unsigned char ch = (unsigned char)clip[i];
+                if (ch == '\r' || ch == '\n') break;
+                if (ch >= 0x20 && ch != 0x7f) clean[w++] = (char)ch;
+            }
+            clean[w] = '\0';
+            if (w > 0) {
+                edit_delete_selection(st);
+                len = strlen(st->edit_buf);
+                if (len + w >= sizeof(st->edit_buf)) {
+                    w = sizeof(st->edit_buf) - 1 - len;
+                }
+                if (w > 0) {
+                    memmove(st->edit_buf + st->edit_cursor + w,
+                            st->edit_buf + st->edit_cursor,
+                            len - st->edit_cursor + 1);
+                    memcpy(st->edit_buf + st->edit_cursor, clean, w);
+                    st->edit_cursor += w;
+                    st->edit_anchor = st->edit_cursor;
+                    mark_dirty(app);
+                }
+            }
+        }
+        return;
+    }
+    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
+        st->edit_buf[0] = '\0';
+        st->edit_cursor = 0;
+        st->edit_anchor = 0;
+        mark_dirty(app);
+        return;
+    }
+    if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_W)) {
+        if (edit_delete_selection(st)) {
+            mark_dirty(app);
+            return;
+        }
+        size_t p = st->edit_cursor;
+        while (p > 0 && isspace((unsigned char)st->edit_buf[p - 1])) p--;
+        while (p > 0 && !isspace((unsigned char)st->edit_buf[p - 1])) p--;
+        if (p < st->edit_cursor) {
+            memmove(st->edit_buf + p, st->edit_buf + st->edit_cursor,
                     len - st->edit_cursor + 1);
-            st->edit_cursor--;
+            st->edit_cursor = p;
+            st->edit_anchor = p;
+            mark_dirty(app);
+        }
+        return;
+    }
+    if (sym == XKB_KEY_BackSpace) {
+        if (edit_delete_selection(st)) {
+            mark_dirty(app);
+        } else if (st->edit_cursor > 0) {
+            size_t prev = utf8_prev_pos(st->edit_buf, st->edit_cursor);
+            memmove(st->edit_buf + prev, st->edit_buf + st->edit_cursor,
+                    len - st->edit_cursor + 1);
+            st->edit_cursor = prev;
+            st->edit_anchor = prev;
             mark_dirty(app);
         }
         return;
     }
     if (sym == XKB_KEY_Delete) {
-        if (st->edit_cursor < len) {
-            memmove(st->edit_buf + st->edit_cursor,
-                    st->edit_buf + st->edit_cursor + 1,
-                    len - st->edit_cursor);
+        if (edit_delete_selection(st)) {
+            mark_dirty(app);
+        } else if (st->edit_cursor < len) {
+            size_t next = utf8_next_pos(st->edit_buf, len, st->edit_cursor);
+            memmove(st->edit_buf + st->edit_cursor, st->edit_buf + next,
+                    len - next + 1);
+            st->edit_anchor = st->edit_cursor;
             mark_dirty(app);
         }
         return;
     }
     if (sym == XKB_KEY_Left) {
-        if (st->edit_cursor > 0) {
-            st->edit_cursor--;
+        if (!shift && st->edit_anchor != st->edit_cursor) {
+            size_t lo = st->edit_anchor < st->edit_cursor ? st->edit_anchor : st->edit_cursor;
+            st->edit_cursor = lo;
+            st->edit_anchor = lo;
+            mark_dirty(app);
+        } else if (st->edit_cursor > 0) {
+            st->edit_cursor = utf8_prev_pos(st->edit_buf, st->edit_cursor);
+            if (!shift) st->edit_anchor = st->edit_cursor;
             mark_dirty(app);
         }
         return;
     }
     if (sym == XKB_KEY_Right) {
-        if (st->edit_cursor < len) {
-            st->edit_cursor++;
+        if (!shift && st->edit_anchor != st->edit_cursor) {
+            size_t hi = st->edit_anchor > st->edit_cursor ? st->edit_anchor : st->edit_cursor;
+            st->edit_cursor = hi;
+            st->edit_anchor = hi;
+            mark_dirty(app);
+        } else if (st->edit_cursor < len) {
+            st->edit_cursor = utf8_next_pos(st->edit_buf, len, st->edit_cursor);
+            if (!shift) st->edit_anchor = st->edit_cursor;
             mark_dirty(app);
         }
         return;
     }
     if (sym == XKB_KEY_Home) {
         st->edit_cursor = 0;
+        if (!shift) st->edit_anchor = 0;
         mark_dirty(app);
         return;
     }
     if (sym == XKB_KEY_End) {
         st->edit_cursor = len;
+        if (!shift) st->edit_anchor = len;
         mark_dirty(app);
         return;
     }
@@ -851,13 +1020,18 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
                 break;
             }
         }
-        if (printable && len + ulen < sizeof(st->edit_buf)) {
-            memmove(st->edit_buf + st->edit_cursor + ulen,
-                    st->edit_buf + st->edit_cursor,
-                    len - st->edit_cursor + 1);
-            memcpy(st->edit_buf + st->edit_cursor, utf8, ulen);
-            st->edit_cursor += ulen;
-            mark_dirty(app);
+        if (printable) {
+            edit_delete_selection(st);
+            len = strlen(st->edit_buf);
+            if (len + ulen < sizeof(st->edit_buf)) {
+                memmove(st->edit_buf + st->edit_cursor + ulen,
+                        st->edit_buf + st->edit_cursor,
+                        len - st->edit_cursor + 1);
+                memcpy(st->edit_buf + st->edit_cursor, utf8, ulen);
+                st->edit_cursor += ulen;
+                st->edit_anchor = st->edit_cursor;
+                mark_dirty(app);
+            }
         }
     }
 }
@@ -996,9 +1170,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             (sym == XKB_KEY_n || sym == XKB_KEY_N ||
              sym == XKB_KEY_r || sym == XKB_KEY_R ||
              sym == XKB_KEY_F2)) {
-            const char *cur = st->cands[0].filename[0]
-                              ? st->cands[0].filename : st->cands[0].title;
-            begin_edit(app, EDIT_PICKER_NAME, 0, "Filename:", cur);
+            begin_filename_edit(app);
             return;
         }
         if (sym == XKB_KEY_d || sym == XKB_KEY_D) {

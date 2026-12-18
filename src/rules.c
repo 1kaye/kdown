@@ -360,6 +360,70 @@ static bool filename_has_ext(const char *name, const char *ext) {
     return strcasecmp(name + nlen - elen, ext) == 0;
 }
 
+void rules_split_filename_ext(const kdown_settings_t *settings, const char *filename,
+                              char *out_stem, size_t stem_cap,
+                              char *out_ext, size_t ext_cap) {
+    if (out_stem && stem_cap > 0) out_stem[0] = '\0';
+    if (out_ext && ext_cap > 0) out_ext[0] = '\0';
+    if (!filename || !*filename) return;
+
+    size_t nlen = strlen(filename);
+    size_t ext_len = 0; /* length without leading dot */
+
+    /* 1. Longest matching custom extension rule */
+    if (settings) {
+        for (size_t i = 0; i < settings->ext_rule_count; i++) {
+            const char *e = settings->ext_rules[i].ext;
+            size_t el = strlen(e);
+            if (el > ext_len && filename_has_ext(filename, e)) {
+                ext_len = el;
+            }
+        }
+    }
+
+    /* 2. Longest matching built-in extension (captures .tar.gz, .pkg.tar.zst, etc.) */
+    for (size_t i = 0; i < sizeof(k_builtin_exts) / sizeof(k_builtin_exts[0]); i++) {
+        const char *e = k_builtin_exts[i].ext;
+        size_t el = strlen(e);
+        if (el > ext_len && filename_has_ext(filename, e)) {
+            ext_len = el;
+        }
+    }
+
+    /* 3. Generic single extension: last '.' after index 0 with 1..15 ASCII alnum chars */
+    if (ext_len == 0) {
+        const char *dot = strrchr(filename, '.');
+        if (dot && dot > filename) {
+            size_t tail = (size_t)((filename + nlen) - (dot + 1));
+            if (tail >= 1 && tail <= 15) {
+                bool valid = true;
+                for (size_t i = 0; i < tail; i++) {
+                    unsigned char ch = (unsigned char)dot[1 + i];
+                    if (!isalnum(ch)) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) ext_len = tail;
+            }
+        }
+    }
+
+    if (ext_len > 0 && nlen > ext_len + 1) {
+        size_t stem_len = nlen - ext_len - 1;
+        if (out_stem && stem_cap > 0) {
+            snprintf(out_stem, stem_cap, "%.*s", (int)stem_len, filename);
+        }
+        if (out_ext && ext_cap > 0) {
+            snprintf(out_ext, ext_cap, "%s", filename + stem_len);
+        }
+    } else {
+        if (out_stem && stem_cap > 0) {
+            snprintf(out_stem, stem_cap, "%s", filename);
+        }
+    }
+}
+
 kdown_cat_t rules_match_builtin_cat(const char *filename) {
     if (!filename || !*filename) return CAT_DEFAULT;
     size_t best_len = 0;

@@ -172,6 +172,22 @@ static void test_rules_and_routing(void) {
     assert(!rules_normalize_ext("../pdf", ext, sizeof(ext)));
     assert(!rules_normalize_ext("a..b", ext, sizeof(ext)));
     assert(!rules_normalize_ext("", ext, sizeof(ext)));
+
+    /* Filename stem/extension splitting (protects extension during rename) */
+    char stem[KDOWN_MAX_TITLE];
+    char suf[KDOWN_MAX_EXT + 2];
+    rules_split_filename_ext(&s, "report.pdf", stem, sizeof(stem), suf, sizeof(suf));
+    assert(strcmp(stem, "report") == 0 && strcmp(suf, ".pdf") == 0);
+    rules_split_filename_ext(&s, "linux-6.12.tar.gz", stem, sizeof(stem), suf, sizeof(suf));
+    assert(strcmp(stem, "linux-6.12") == 0 && strcmp(suf, ".tar.gz") == 0);
+    rules_split_filename_ext(&s, "pkg-1.0.pkg.tar.zst", stem, sizeof(stem), suf, sizeof(suf));
+    assert(strcmp(stem, "pkg-1.0") == 0 && strcmp(suf, ".pkg.tar.zst") == 0);
+    rules_split_filename_ext(&s, "MyApp.AppImage", stem, sizeof(stem), suf, sizeof(suf));
+    assert(strcmp(stem, "MyApp") == 0 && strcmp(suf, ".AppImage") == 0);
+    rules_split_filename_ext(&s, ".bashrc", stem, sizeof(stem), suf, sizeof(suf));
+    assert(strcmp(stem, ".bashrc") == 0 && strcmp(suf, "") == 0);
+    rules_split_filename_ext(&s, "Makefile", stem, sizeof(stem), suf, sizeof(suf));
+    assert(strcmp(stem, "Makefile") == 0 && strcmp(suf, "") == 0);
 }
 
 static void test_config_parse_and_roundtrip(void) {
@@ -1141,12 +1157,16 @@ static void test_kbit_headless_ui_and_lint(void) {
     assert(ctx.last_hit.kind == HIT_PICKER_NAME_BTN);
 
     st.edit_target = EDIT_PICKER_NAME;
-    snprintf(st.edit_buf, sizeof(st.edit_buf), "renamed_report.pdf");
+    snprintf(st.edit_buf, sizeof(st.edit_buf), "renamed_report");
+    snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".pdf");
+    st.edit_anchor = 0;
     st.edit_cursor = strlen(st.edit_buf);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
     assert(kbit_test_find(&t, "edit_picker_name") != NULL);
     st.edit_target = EDIT_NONE;
+    st.edit_suffix[0] = '\0';
+    st.edit_anchor = 0;
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_picker_dir", draw_for_kbit_test, &ctx));

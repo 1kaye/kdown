@@ -19,6 +19,12 @@ void rules_sanitize_filename(const char *in, char *out, size_t cap);
 /* Extract and sanitize a filename from an HTTP(S) URL path. */
 void rules_filename_from_url(const char *url, char *out, size_t cap);
 
+/* Split a filename into editable stem and locked extension suffix (including leading '.',
+ * e.g. "report.pdf" -> "report" + ".pdf", "src.tar.gz" -> "src" + ".tar.gz"). */
+void rules_split_filename_ext(const kdown_settings_t *settings, const char *filename,
+                              char *out_stem, size_t stem_cap,
+                              char *out_ext, size_t ext_cap);
+
 /* Match a filename against built-in category extension tables (longest suffix wins).
  * Returns CAT_DEFAULT if no category matches. */
 kdown_cat_t rules_match_builtin_cat(const char *filename);
