@@ -89,8 +89,6 @@ Alternatively, load `extension/manifest.json` manually in Firefox via `about:deb
 | **Global** | `Ctrl+V` | Paste URL from clipboard (auto-detects file vs video) |
 | **Global** | `s` | Toggle **Rules & Privacy** settings view |
 | **Global** | `q` / `Ctrl+Q` | Quit (cancels & cleans up active temporary files) |
-| **Downloads** | `d` / `Ctrl+O` | Change default download folder (native folder picker) |
-| **Downloads** | `Shift+D` | Edit default download folder inline |
 | **Downloads** | `j` / `k` / `↑` / `↓` | Select download row |
 | **Downloads** | `c` / `x` | Cancel active download & delete partials (or remove finished item) |
 | **Downloads** | `r` | Retry failed / cancelled download |

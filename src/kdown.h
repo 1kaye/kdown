@@ -92,7 +92,6 @@ typedef enum {
 
 typedef enum {
     EDIT_NONE = 0,
-    EDIT_TOP_DIR,          /* inline edit of top-bar default download_dir */
     EDIT_PICKER_DIR,       /* inline edit of destination folder in MODE_PICKER */
     EDIT_SET_PROXY_URL,    /* inline edit of privacy.proxy_url */
     EDIT_SET_DOH_URL,      /* inline edit of privacy.doh_url */
@@ -200,10 +199,7 @@ typedef struct {
     char status_msg[KDOWN_MAX_TITLE];
     int64_t status_until_ms;
 
-    /* Inline text editing state (dir_editing/dir_buf kept in sync for EDIT_TOP_DIR) */
-    bool dir_editing;
-    char dir_buf[KDOWN_MAX_PATH];
-    size_t dir_cursor;
+    /* Inline text editing state */
     kdown_edit_target_t edit_target;
     int edit_index;
     char edit_prompt[KDOWN_MAX_STR];
@@ -215,7 +211,6 @@ typedef struct {
     bool file_dialog;
 
     /* Pointer hover state (logical UI feedback, optional) */
-    bool hover_dir;
     bool hover_privacy;
     bool hover_settings_btn;
     int hover_quality;      /* -1 when none, else 0..QUAL_COUNT-1 */
@@ -229,7 +224,6 @@ typedef struct {
 /* Pure UI hit-testing contract between src/ui.c and src/main.c */
 typedef enum {
     HIT_NONE = 0,
-    HIT_DIR_BAR,
     HIT_PRIVACY_BADGE,
     HIT_SETTINGS_BTN,
     HIT_DL_ROW,

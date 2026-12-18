@@ -429,15 +429,12 @@ static void prop_fuzz_ui(void) {
         st.privacy_proxy_ok = (rng_u32(2) == 1);
         st.settings_sel = rng_u32((uint32_t)kdown_settings_row_count(&st));
         st.edit_target = (rng_u32(4) == 0)
-            ? (kdown_edit_target_t)(1 + rng_u32(8))
+            ? (kdown_edit_target_t)(1 + rng_u32(7))
             : EDIT_NONE;
-        st.dir_editing = (st.edit_target == EDIT_TOP_DIR);
         if (st.edit_target != EDIT_NONE) {
             snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Prompt %d:", iter);
             snprintf(st.edit_buf, sizeof(st.edit_buf), "/tmp/path_%d", iter);
             st.edit_cursor = rng_u32((uint32_t)(strlen(st.edit_buf) + 1));
-            snprintf(st.dir_buf, sizeof(st.dir_buf), "%s", st.edit_buf);
-            st.dir_cursor = st.edit_cursor;
         }
         ui_render(px, w, h, w, scale, &st);
 

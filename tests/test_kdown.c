@@ -800,16 +800,14 @@ static void test_ui_render_and_hit_test(void) {
     /* Empty downloads + top bar privacy badge & settings button hits */
     st.privacy_proxy_ok = true;
     ui_render(px, w, h, w, 1, &st);
-    bool found_priv = false, found_set = false, found_dir = false;
+    bool found_priv = false, found_set = false;
     for (int x = 0; x < w; x += 4) {
         kdown_hit_t hit = ui_hit_test(w, h, 1, &st, x, 16);
         if (hit.kind == HIT_PRIVACY_BADGE) found_priv = true;
         if (hit.kind == HIT_SETTINGS_BTN)  found_set = true;
-        if (hit.kind == HIT_DIR_BAR)       found_dir = true;
     }
     assert(found_priv);
     assert(found_set);
-    assert(found_dir);
 
     /* Mixed media + direct file downloads */
     kdown_dl_t *dl1 = kdown_state_add_download(&st, "https://example.com/v",
@@ -1046,8 +1044,11 @@ static void test_kbit_headless_ui_and_lint(void) {
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
     assert(kbit_test_find(&t, "privacy_badge") != NULL);
-    assert(kbit_test_find(&t, "btn_settings") != NULL);
-    assert(kbit_test_find(&t, "dir_bar") != NULL);
+    const kbit_node_t *set_btn = kbit_test_find(&t, "btn_settings");
+    assert(set_btn != NULL);
+    assert(set_btn->rect.x + set_btn->rect.w == KDOWN_DEFAULT_W - 14);
+    assert(kbit_test_find(&t, "dir_bar") == NULL);
+    assert(kbit_test_find(&t, "edit_top_dir") == NULL);
 
     /* Click privacy badge and settings button by ID */
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };

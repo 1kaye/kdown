@@ -41,7 +41,6 @@ typedef struct {
 
     kbit_rect_t privacy_rect;
     kbit_rect_t settings_btn;
-    kbit_rect_t dir_rect;
 
     /* MODE_DOWNLOADS */
     int dl_list_y;
@@ -75,10 +74,6 @@ typedef struct {
     int set_hdr_h;
     int set_row_h;
 } ui_layout_t;
-
-static bool is_top_dir_editing(const kdown_state_t *st) {
-    return st && (st->dir_editing || st->edit_target == EDIT_TOP_DIR);
-}
 
 static const char *shorten_home_path(const char *path, char *out, size_t cap) {
     if (!out || cap == 0) return "";
@@ -304,7 +299,7 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
     L->canvas_h = L->bot_y - L->canvas_y;
     if (L->canvas_h < 0) L->canvas_h = 0;
 
-    /* Top bar: Left = kdown + privacy badge, Right = [Rules/Settings] + Dir: <path> */
+    /* Top bar: Left = kdown + privacy badge, Right = [Rules/Settings] */
     int brand_w = kbit_font_text_width("kdown", sc);
     int left_end = L->pad_x + brand_w;
 
@@ -328,30 +323,10 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
     int item_y = top_y + (L->top_h - item_h) / 2;
 
     if (avail_right > 0 && item_h > 0) {
-        if (is_top_dir_editing(st)) {
-            L->dir_rect = (kbit_rect_t){ right_min_x, item_y, avail_right, item_h };
-        } else {
-            const char *set_lbl = "Rules/Settings";
-            int set_w = kbit_font_text_width(set_lbl, sc) + 14 * sc;
-            int gap = 8 * sc;
-
-            char short_dir[KDOWN_MAX_PATH];
-            const char *raw_dir = (st && st->download_dir[0]) ? st->download_dir : "~";
-            const char *disp_dir = shorten_home_path(raw_dir, short_dir, sizeof(short_dir));
-            int dir_want = kbit_font_text_width("Dir: ", sc) +
-                           kbit_font_text_width(disp_dir, sc) + 14 * sc;
-
-            if (avail_right >= set_w + gap + 64 * sc) {
-                int max_dir_w = avail_right - set_w - gap;
-                int dir_w = dir_want < max_dir_w ? dir_want : max_dir_w;
-                L->dir_rect = (kbit_rect_t){ w - L->pad_x - dir_w, item_y, dir_w, item_h };
-                L->settings_btn = (kbit_rect_t){ L->dir_rect.x - gap - set_w, item_y, set_w, item_h };
-            } else if (avail_right >= set_w) {
-                L->settings_btn = (kbit_rect_t){ w - L->pad_x - set_w, item_y, set_w, item_h };
-            } else {
-                int dir_w = dir_want < avail_right ? dir_want : avail_right;
-                L->dir_rect = (kbit_rect_t){ w - L->pad_x - dir_w, item_y, dir_w, item_h };
-            }
+        const char *set_lbl = "Rules/Settings";
+        int set_w = kbit_font_text_width(set_lbl, sc) + 14 * sc;
+        if (avail_right >= set_w) {
+            L->settings_btn = (kbit_rect_t){ w - L->pad_x - set_w, item_y, set_w, item_h };
         }
     }
 
@@ -540,29 +515,6 @@ static void render_top_bar(kbit_ui_t *ui, const ui_layout_t *L,
         draw_pill_btn(c, t, L->settings_btn, "Rules/Settings",
                       st->mode == MODE_SETTINGS, hov, false);
     }
-
-    /* Default download directory bar or inline editor */
-    if (L->dir_rect.w > 0 && L->dir_rect.h > 0) {
-        bool editing = is_top_dir_editing(st);
-        bool hov = reg_region(ui, editing ? "edit_top_dir" : "dir_bar", "Dir",
-                              L->dir_rect, editing, hit, HIT_DIR_BAR, 0) || st->hover_dir;
-        if (editing) {
-            const char *buf = st->dir_editing ? st->dir_buf : st->edit_buf;
-            size_t cur = st->dir_editing ? st->dir_cursor : st->edit_cursor;
-            draw_inline_input(c, t, L->dir_rect, "Dir: ", buf, cur);
-        } else {
-            if (hov) kbit_draw_rect(c, L->dir_rect, t->hover_bg);
-            int ix = L->dir_rect.x + 7 * sc;
-            int avail = L->dir_rect.w - 14 * sc;
-            int lbl_w = kbit_font_text_width("Dir: ", sc);
-            kbit_draw_text(c, ix, ty, "Dir: ", t->text_dim);
-            char short_dir[KDOWN_MAX_PATH];
-            const char *raw = st->download_dir[0] ? st->download_dir : "~";
-            const char *disp = shorten_home_path(raw, short_dir, sizeof(short_dir));
-            kbit_draw_text_clipped(c, ix + lbl_w, ty, avail - lbl_w, disp,
-                                   hov ? t->text_pri : t->text_sec);
-        }
-    }
 }
 
 static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_state_t *st) {
@@ -582,10 +534,10 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
     }
 
     const char *hint = "";
-    if (st->dir_editing || st->edit_target != EDIT_NONE) {
+    if (st->edit_target != EDIT_NONE) {
         hint = "Enter save   Esc cancel   Ctrl+U clear";
     } else if (st->mode == MODE_DOWNLOADS) {
-        hint = "Ctrl+V paste   s settings   d folder   x cancel/remove   j/k select   q quit";
+        hint = "Ctrl+V paste   s settings   x cancel/remove   j/k select   q quit";
     } else if (st->mode == MODE_PROBING) {
         hint = "Esc cancel";
     } else if (st->mode == MODE_PICKER) {
@@ -614,7 +566,7 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
                            "Super+Alt+D in Firefox (video) \xC2\xB7 right-click link (file)",
                            t->text_sec);
         draw_text_centered(c, mid_y + 14 * sc, max_w,
-                           "Ctrl+V (paste) \xC2\xB7 s (rules & privacy) \xC2\xB7 d (folder)",
+                           "Ctrl+V (paste) \xC2\xB7 s (rules, folders & privacy)",
                            t->text_dim);
         return;
     }
@@ -1178,7 +1130,6 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
 
     int sty = L->set_top_y + (L->set_top_h - KBIT_FONT_H * sc) / 2;
     const char *right_note = (st->edit_target != EDIT_NONE &&
-                              st->edit_target != EDIT_TOP_DIR &&
                               st->edit_target != EDIT_PICKER_DIR)
                              ? "Enter save  Esc cancel" : "Esc back";
     int rnote_w = kbit_font_text_width(right_note, sc);

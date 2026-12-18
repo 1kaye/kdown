@@ -24,7 +24,6 @@
 
 typedef enum {
     PICK_NONE = 0,
-    PICK_TOP_DIR,
     PICK_PICKER_OVERRIDE,
     PICK_SET_CAT,
     PICK_SET_EXT,
@@ -329,14 +328,6 @@ static bool extract_first_url(const char *data, size_t len, char *out, size_t ca
 
 /* ---- Unified Inline Editing & Folder Picker ---- */
 
-static void sync_dir_edit_compat(kdown_state_t *st) {
-    st->dir_editing = (st->edit_target == EDIT_TOP_DIR);
-    if (st->dir_editing) {
-        snprintf(st->dir_buf, sizeof(st->dir_buf), "%s", st->edit_buf);
-        st->dir_cursor = st->edit_cursor;
-    }
-}
-
 static void begin_edit(kdown_app_t *app, kdown_edit_target_t target, int index,
                        const char *prompt, const char *initial) {
     kdown_state_t *st = &app->st;
@@ -346,7 +337,6 @@ static void begin_edit(kdown_app_t *app, kdown_edit_target_t target, int index,
     snprintf(st->edit_buf, sizeof(st->edit_buf), "%.*s",
              (int)(sizeof(st->edit_buf) - 1), initial ? initial : "");
     st->edit_cursor = strlen(st->edit_buf);
-    sync_dir_edit_compat(st);
     mark_dirty(app);
 }
 
@@ -358,7 +348,6 @@ static void cancel_edit(kdown_app_t *app) {
     st->edit_buf[0] = '\0';
     st->edit_cursor = 0;
     st->new_ext_pending[0] = '\0';
-    sync_dir_edit_compat(st);
     mark_dirty(app);
 }
 
@@ -380,11 +369,6 @@ static void apply_folder_choice(kdown_app_t *app, picker_target_t target,
     }
 
     switch (target) {
-        case PICK_TOP_DIR:
-            kdown_state_set_download_dir(st, expanded);
-            save_current_config(app);
-            set_status(app, "Default download folder saved", 2500);
-            break;
         case PICK_PICKER_OVERRIDE:
             snprintf(st->picker_dest_override, sizeof(st->picker_dest_override), "%s", expanded);
             for (size_t i = 0; i < st->cand_count; i++) {
@@ -466,12 +450,8 @@ static void commit_edit(kdown_app_t *app) {
     st->edit_prompt[0] = '\0';
     st->edit_buf[0] = '\0';
     st->edit_cursor = 0;
-    sync_dir_edit_compat(st);
 
     switch (target) {
-        case EDIT_TOP_DIR:
-            apply_folder_choice(app, PICK_TOP_DIR, 0, s);
-            break;
         case EDIT_PICKER_DIR:
             apply_folder_choice(app, PICK_PICKER_OVERRIDE, 0, s);
             break;
@@ -666,12 +646,6 @@ static void delete_settings_ext_rule(kdown_app_t *app, size_t ridx) {
 static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
     kdown_state_t *st = &app->st;
     switch (hit.kind) {
-        case HIT_DIR_BAR:
-            if (st->edit_target != EDIT_TOP_DIR) {
-                trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
-                                      st->download_dir, "Default folder:", false);
-            }
-            break;
         case HIT_PRIVACY_BADGE:
             if (st->edit_target != EDIT_NONE) cancel_edit(app);
             if (st->mode != MODE_SETTINGS) toggle_settings_mode(app);
@@ -791,7 +765,6 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
     if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
         st->edit_buf[0] = '\0';
         st->edit_cursor = 0;
-        sync_dir_edit_compat(st);
         mark_dirty(app);
         return;
     }
@@ -801,7 +774,6 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
                     st->edit_buf + st->edit_cursor,
                     len - st->edit_cursor + 1);
             st->edit_cursor--;
-            sync_dir_edit_compat(st);
             mark_dirty(app);
         }
         return;
@@ -811,7 +783,6 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
             memmove(st->edit_buf + st->edit_cursor,
                     st->edit_buf + st->edit_cursor + 1,
                     len - st->edit_cursor);
-            sync_dir_edit_compat(st);
             mark_dirty(app);
         }
         return;
@@ -819,7 +790,6 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
     if (sym == XKB_KEY_Left) {
         if (st->edit_cursor > 0) {
             st->edit_cursor--;
-            sync_dir_edit_compat(st);
             mark_dirty(app);
         }
         return;
@@ -827,20 +797,17 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
     if (sym == XKB_KEY_Right) {
         if (st->edit_cursor < len) {
             st->edit_cursor++;
-            sync_dir_edit_compat(st);
             mark_dirty(app);
         }
         return;
     }
     if (sym == XKB_KEY_Home) {
         st->edit_cursor = 0;
-        sync_dir_edit_compat(st);
         mark_dirty(app);
         return;
     }
     if (sym == XKB_KEY_End) {
         st->edit_cursor = len;
-        sync_dir_edit_compat(st);
         mark_dirty(app);
         return;
     }
@@ -859,7 +826,6 @@ static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const cha
                     len - st->edit_cursor + 1);
             memcpy(st->edit_buf + st->edit_cursor, utf8, ulen);
             st->edit_cursor += ulen;
-            sync_dir_edit_compat(st);
             mark_dirty(app);
         }
     }
@@ -1057,18 +1023,6 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
     }
 
     /* MODE_DOWNLOADS */
-    if (((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_o || sym == XKB_KEY_O)) ||
-        (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_d)) {
-        trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
-                              st->download_dir, "Default folder:", false);
-        return;
-    }
-    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_D) {
-        trigger_folder_select(app, PICK_TOP_DIR, EDIT_TOP_DIR, 0,
-                              st->download_dir, "Default folder:", true);
-        return;
-    }
-
     int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS);
     if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
         if (st->dl_count > 0 && st->dl_sel + 1 < st->dl_count) {
