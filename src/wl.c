@@ -977,8 +977,8 @@ struct kdown_wl *wl_create(const char *app_id, const char *title,
     if (!wl) return NULL;
     for (int i = 0; i < WL_SHM_SLOTS; i++) wl->slots[i].fd = -1;
     wl->active_slot = -1;
-    wl->logical_w = clamp_dim(init_w > 0 ? init_w : 760);
-    wl->logical_h = clamp_dim(init_h > 0 ? init_h : 480);
+    wl->logical_w = clamp_dim(init_w > 0 ? init_w : 780);
+    wl->logical_h = clamp_dim(init_h > 0 ? init_h : 500);
     wl->pending_w = wl->logical_w;
     wl->pending_h = wl->logical_h;
     wl->scale_120 = 120;
