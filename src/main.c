@@ -218,9 +218,55 @@ static void update_title(kdown_app_t *app) {
     kbit_wl_set_title(app->wl, app->win_title);
 }
 
+static void clamp_picker_quality(kdown_state_t *st) {
+    if (!st || st->picker_kind != DL_KIND_MEDIA) return;
+    bool audio_only = false;
+    int max_h = ytdlp_picker_max_height(st, &audio_only);
+    st->quality = ytdlp_clamp_quality(st->quality, max_h, audio_only);
+}
+
+static void cycle_picker_quality(kdown_state_t *st, int dir) {
+    if (!st || st->picker_kind != DL_KIND_MEDIA) return;
+    bool audio_only = false;
+    int max_h = ytdlp_picker_max_height(st, &audio_only);
+    kdown_quality_t avail[QUAL_COUNT];
+    int n = 0;
+    int cur = 0;
+    for (int i = 0; i < QUAL_COUNT; i++) {
+        kdown_quality_t q = (kdown_quality_t)i;
+        if (!ytdlp_quality_available(q, max_h, audio_only)) continue;
+        if (q == st->quality) cur = n;
+        avail[n++] = q;
+    }
+    if (n <= 0) {
+        st->quality = QUAL_BEST;
+        return;
+    }
+    int next = (cur + dir + n) % n;
+    st->quality = avail[next];
+}
+
+static bool select_picker_quality_slot(kdown_state_t *st, int slot) {
+    if (!st || st->picker_kind != DL_KIND_MEDIA || slot < 0) return false;
+    bool audio_only = false;
+    int max_h = ytdlp_picker_max_height(st, &audio_only);
+    int seen = 0;
+    for (int i = 0; i < QUAL_COUNT; i++) {
+        kdown_quality_t q = (kdown_quality_t)i;
+        if (!ytdlp_quality_available(q, max_h, audio_only)) continue;
+        if (seen == slot) {
+            st->quality = q;
+            return true;
+        }
+        seen++;
+    }
+    return false;
+}
+
 static void refresh_picker_media_destinations(kdown_app_t *app) {
     kdown_state_t *st = &app->st;
     if (st->mode != MODE_PICKER || st->picker_kind != DL_KIND_MEDIA) return;
+    clamp_picker_quality(st);
     if (st->picker_dest_override[0]) return;
     for (size_t i = 0; i < st->cand_count; i++) {
         if (st->cands[i].kind == DL_KIND_MEDIA) {
@@ -389,9 +435,21 @@ static void begin_filename_edit(kdown_app_t *app) {
     if (st->picker_kind == DL_KIND_FILE) {
         rules_split_filename_ext(&st->settings, cur, stem, sizeof(stem), ext, sizeof(ext));
     } else {
-        /* For yt-dlp videos, yt-dlp appends the media format extension automatically */
-        snprintf(stem, sizeof(stem), "%s", cur);
-        snprintf(ext, sizeof(ext), ".ext");
+        /* Derive the real media container extension when known; otherwise leave empty
+         * (no fake ".ext" suffix pill). yt-dlp still appends ".%(ext)s" on download. */
+        clamp_picker_quality(st);
+        ytdlp_candidate_rename_suffix(cand, st->quality, ext, sizeof(ext));
+        if (ext[0]) {
+            size_t clen = strlen(cur);
+            size_t elen = strlen(ext);
+            if (clen > elen && strcasecmp(cur + clen - elen, ext) == 0) {
+                snprintf(stem, sizeof(stem), "%.*s", (int)(clen - elen), cur);
+            } else {
+                snprintf(stem, sizeof(stem), "%s", cur);
+            }
+        } else {
+            snprintf(stem, sizeof(stem), "%s", cur);
+        }
     }
     begin_edit(app, EDIT_PICKER_NAME, (int)idx, "Filename:", stem);
     snprintf(st->edit_suffix, sizeof(st->edit_suffix), "%s", ext);
@@ -603,6 +661,7 @@ static void start_selected_downloads(kdown_app_t *app) {
 
     size_t sel_cnt = kdown_state_selected_cand_count(st);
     int added = 0;
+    clamp_picker_quality(st);
 
     if (sel_cnt == 0) {
         size_t idx = st->cand_sel < st->cand_count ? st->cand_sel : 0;
@@ -764,15 +823,20 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             break;
         case HIT_QUALITY_PILL:
             if (hit.index >= 0 && hit.index < QUAL_COUNT) {
-                st->quality = (kdown_quality_t)hit.index;
-                refresh_picker_media_destinations(app);
-                mark_dirty(app);
+                bool audio_only = false;
+                int max_h = ytdlp_picker_max_height(st, &audio_only);
+                if (ytdlp_quality_available((kdown_quality_t)hit.index, max_h, audio_only)) {
+                    st->quality = (kdown_quality_t)hit.index;
+                    refresh_picker_media_destinations(app);
+                    mark_dirty(app);
+                }
             }
             break;
         case HIT_CAND_ROW:
             if (hit.index >= 0 && (size_t)hit.index < st->cand_count) {
                 st->cand_sel = (size_t)hit.index;
                 st->cands[hit.index].selected = !st->cands[hit.index].selected;
+                refresh_picker_media_destinations(app);
                 mark_dirty(app);
             }
             break;
@@ -1036,6 +1100,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             if (sym == XKB_KEY_space) {
                 if (st->cand_sel < st->cand_count) {
                     st->cands[st->cand_sel].selected = !st->cands[st->cand_sel].selected;
+                    refresh_picker_media_destinations(app);
                     mark_dirty(app);
                 }
                 return;
@@ -1043,25 +1108,27 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             if (sym == XKB_KEY_a) {
                 bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
                 for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
+                refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
             }
             if (sym == XKB_KEY_Left || sym == XKB_KEY_h) {
-                st->quality = (kdown_quality_t)((st->quality + QUAL_COUNT - 1) % QUAL_COUNT);
+                cycle_picker_quality(st, -1);
                 refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
             }
             if (sym == XKB_KEY_Right || sym == XKB_KEY_l || sym == XKB_KEY_Tab) {
-                st->quality = (kdown_quality_t)((st->quality + 1) % QUAL_COUNT);
+                cycle_picker_quality(st, 1);
                 refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
             }
             if (sym >= XKB_KEY_1 && sym <= XKB_KEY_5) {
-                st->quality = (kdown_quality_t)(sym - XKB_KEY_1);
-                refresh_picker_media_destinations(app);
-                mark_dirty(app);
+                if (select_picker_quality_slot(st, (int)(sym - XKB_KEY_1))) {
+                    refresh_picker_media_destinations(app);
+                    mark_dirty(app);
+                }
                 return;
             }
         }

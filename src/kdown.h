@@ -131,6 +131,8 @@ typedef struct {
     char rule_label[KDOWN_MAX_RULE_LABEL];
     char duration[KDOWN_MAX_STR];
     char format_summary[KDOWN_MAX_STR];
+    char ext[KDOWN_MAX_EXT]; /* container ext without dot (e.g. "mp4"), "" if unknown */
+    int max_height;          /* max video height in px (0 = unknown) */
     kdown_cand_source_t source;
     kdown_dl_kind_t kind;
     bool selected;

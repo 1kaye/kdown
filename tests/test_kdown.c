@@ -1141,7 +1141,13 @@ static void test_kbit_headless_ui_and_lint(void) {
 
     st.edit_target = EDIT_PICKER_NAME;
     snprintf(st.edit_buf, sizeof(st.edit_buf), "custom_video");
-    snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".ext");
+    snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".mp4");
+    kbit_ui_clear_focus(&t.ui);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "edit_picker_name") != NULL);
+    /* Also verify omitted locked_suffix (unknown container ext) renders cleanly */
+    st.edit_suffix[0] = '\0';
     kbit_ui_clear_focus(&t.ui);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
@@ -1428,6 +1434,185 @@ static void test_kbit_v03_drag_select_scroll_and_dirty(void) {
     kbit_test_free(&t);
 }
 
+static void test_quality_filtering_and_video_rename_suffix(void) {
+    /* 1. Probe parsing for height & ext (8-field + legacy 6-field + fallback) */
+    kdown_candidate_t c720;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tClip 720\thttps://example.com/720\tNA\t03:10\t1280x720\tid720\t720\tmp4",
+        "https://example.com/page", &c720));
+    assert(c720.max_height == 720);
+    assert(strcmp(c720.ext, "mp4") == 0);
+
+    kdown_candidate_t c360;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tClip 360\thttps://example.com/360\tNA\t01:00\t640x360\tid360",
+        "https://example.com/page", &c360));
+    assert(c360.max_height == 360);
+    assert(c360.ext[0] == '\0');
+
+    kdown_candidate_t c1080;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tClip 1080\thttps://example.com/1080\tNA\t10:00\t1920x1080\tid1080\t1080\tmkv",
+        "https://example.com/page", &c1080));
+    assert(c1080.max_height == 1080);
+    assert(strcmp(c1080.ext, "mkv") == 0);
+
+    kdown_candidate_t caud;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tPodcast\thttps://example.com/aud\tNA\t45:00\taudio only\tidaud\tNA\tm4a",
+        "https://example.com/page", &caud));
+    assert(caud.max_height == 0);
+    assert(ytdlp_candidate_is_audio_only(&caud));
+    assert(strcmp(caud.ext, "m4a") == 0);
+
+    kdown_candidate_t cunk;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tUnknown\thttps://example.com/u\tNA\tNA\tNA\tidu\tNA\tNA",
+        "https://example.com/page", &cunk));
+    assert(cunk.max_height == 0);
+    assert(cunk.ext[0] == '\0');
+    assert(!ytdlp_candidate_is_audio_only(&cunk));
+
+    /* Literal placeholder ".ext" / "%(ext)s" must be rejected */
+    kdown_candidate_t cbadext;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tBad\thttps://example.com/b\tNA\t01:00\t1280x720\tidb\t720\text",
+        "https://example.com/page", &cbadext));
+    assert(cbadext.ext[0] == '\0');
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tBad2\thttps://example.com/b2\tNA\t01:00\t1280x720\tidb2\t720\t%(ext)s",
+        "https://example.com/page", &cbadext));
+    assert(cbadext.ext[0] == '\0');
+
+    /* 2. Availability filtering & clamping */
+    assert(ytdlp_quality_available(QUAL_BEST, 720, false));
+    assert(!ytdlp_quality_available(QUAL_1080P, 720, false));
+    assert(ytdlp_quality_available(QUAL_720P, 720, false));
+    assert(ytdlp_quality_available(QUAL_480P, 720, false));
+    assert(ytdlp_quality_available(QUAL_AUDIO, 720, false));
+    assert(ytdlp_clamp_quality(QUAL_1080P, 720, false) == QUAL_BEST);
+    assert(ytdlp_clamp_quality(QUAL_720P, 720, false) == QUAL_720P);
+
+    assert(ytdlp_quality_available(QUAL_BEST, 360, false));
+    assert(!ytdlp_quality_available(QUAL_1080P, 360, false));
+    assert(!ytdlp_quality_available(QUAL_720P, 360, false));
+    assert(!ytdlp_quality_available(QUAL_480P, 360, false));
+    assert(ytdlp_quality_available(QUAL_AUDIO, 360, false));
+
+    /* Unknown height -> graceful fallback shows all presets */
+    for (int i = 0; i < QUAL_COUNT; i++) {
+        assert(ytdlp_quality_available((kdown_quality_t)i, 0, false));
+    }
+
+    /* Audio-only hides height presets */
+    assert(ytdlp_quality_available(QUAL_BEST, 0, true));
+    assert(ytdlp_quality_available(QUAL_AUDIO, 0, true));
+    assert(!ytdlp_quality_available(QUAL_1080P, 0, true));
+    assert(!ytdlp_quality_available(QUAL_720P, 0, true));
+    assert(!ytdlp_quality_available(QUAL_480P, 0, true));
+
+    /* 3. Rename suffix derivation (NEVER literal ".ext") */
+    char suf[KDOWN_MAX_EXT + 2];
+    ytdlp_candidate_rename_suffix(&c720, QUAL_BEST, suf, sizeof(suf));
+    assert(strcmp(suf, ".mp4") == 0);
+    ytdlp_candidate_rename_suffix(&c720, QUAL_720P, suf, sizeof(suf));
+    assert(strcmp(suf, ".mp4") == 0);
+    /* Lower cap than max_height may pick another container -> omit suffix */
+    ytdlp_candidate_rename_suffix(&c1080, QUAL_BEST, suf, sizeof(suf));
+    assert(strcmp(suf, ".mkv") == 0);
+    ytdlp_candidate_rename_suffix(&c1080, QUAL_720P, suf, sizeof(suf));
+    assert(suf[0] == '\0');
+    /* Video in Audio mode -> omit suffix (never .mp4 or .ext) */
+    ytdlp_candidate_rename_suffix(&c720, QUAL_AUDIO, suf, sizeof(suf));
+    assert(suf[0] == '\0');
+    /* Audio-only candidate keeps its real audio extension */
+    ytdlp_candidate_rename_suffix(&caud, QUAL_AUDIO, suf, sizeof(suf));
+    assert(strcmp(suf, ".m4a") == 0);
+    /* Unknown ext omits suffix (never .ext) */
+    ytdlp_candidate_rename_suffix(&cunk, QUAL_BEST, suf, sizeof(suf));
+    assert(suf[0] == '\0');
+    ytdlp_candidate_rename_suffix(&cbadext, QUAL_BEST, suf, sizeof(suf));
+    assert(suf[0] == '\0');
+    /* Direct DOM video URL infers real extension; m3u8 manifest does not */
+    kdown_candidate_t cdom = {0};
+    cdom.kind = DL_KIND_MEDIA;
+    cdom.source = CAND_SRC_DOM;
+    snprintf(cdom.url, sizeof(cdom.url), "https://cdn.example.com/clip.webm");
+    ytdlp_candidate_rename_suffix(&cdom, QUAL_BEST, suf, sizeof(suf));
+    assert(strcmp(suf, ".webm") == 0);
+    ytdlp_candidate_rename_suffix(&cdom, QUAL_480P, suf, sizeof(suf));
+    assert(strcmp(suf, ".webm") == 0);
+    snprintf(cdom.url, sizeof(cdom.url), "https://cdn.example.com/stream.m3u8");
+    ytdlp_candidate_rename_suffix(&cdom, QUAL_BEST, suf, sizeof(suf));
+    assert(suf[0] == '\0');
+
+    /* 4. Multi-candidate picker max_height resolution */
+    kdown_state_t st;
+    kdown_state_init(&st);
+    st.mode = MODE_PICKER;
+    st.picker_kind = DL_KIND_MEDIA;
+    c720.selected = true;
+    c1080.selected = false;
+    kdown_state_add_candidate(&st, &c720);
+    kdown_state_add_candidate(&st, &c1080);
+
+    bool audio_only = false;
+    assert(ytdlp_picker_max_height(&st, &audio_only) == 720 && !audio_only);
+
+    /* Selecting 1080p candidate raises effective max height */
+    st.cands[1].selected = true;
+    assert(ytdlp_picker_max_height(&st, &audio_only) == 1080 && !audio_only);
+
+    /* Adding & selecting an unknown-height candidate falls back to 0 (all presets) */
+    cunk.selected = true;
+    kdown_state_add_candidate(&st, &cunk);
+    assert(ytdlp_picker_max_height(&st, &audio_only) == 0 && !audio_only);
+
+    /* 5. Headless UI verification: 720p picker hides 1080p pill and stays lint-clean */
+    kbit_test_t t;
+    assert(kbit_test_init(&t, KDOWN_DEFAULT_W, KDOWN_DEFAULT_H, 1));
+    kdown_state_clear_candidates(&st);
+    c720.selected = true;
+    kdown_state_add_candidate(&st, &c720);
+    st.quality = QUAL_1080P; /* Simulate default_quality=1080p from config */
+
+    kbit_test_ctx_t ctx = { .st = &st, .last_hit = { .kind = HIT_NONE, .index = -1 } };
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "qual_pill_0") != NULL); /* Best */
+    assert(kbit_test_find(&t, "qual_pill_1") == NULL); /* 1080p MUST NOT appear */
+    assert(kbit_test_find(&t, "qual_pill_2") != NULL); /* 720p */
+    assert(kbit_test_find(&t, "qual_pill_3") != NULL); /* 480p */
+    assert(kbit_test_find(&t, "qual_pill_4") != NULL); /* Audio */
+
+    /* Audio-only picker hides all height-capped pills */
+    kdown_state_clear_candidates(&st);
+    caud.selected = true;
+    kdown_state_add_candidate(&st, &caud);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(kbit_test_find(&t, "qual_pill_0") != NULL);
+    assert(kbit_test_find(&t, "qual_pill_1") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_2") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_3") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_4") != NULL);
+
+    /* Unknown-height picker falls back to showing all 5 pills */
+    kdown_state_clear_candidates(&st);
+    cunk.selected = true;
+    kdown_state_add_candidate(&st, &cunk);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    for (int i = 0; i < QUAL_COUNT; i++) {
+        char id[24];
+        snprintf(id, sizeof(id), "qual_pill_%d", i);
+        assert(kbit_test_find(&t, id) != NULL);
+    }
+
+    kbit_test_free(&t);
+    kdown_state_free(&st);
+}
+
 int main(void) {
     printf("Running kdown unit tests:\n");
     RUN_TEST(test_quality_and_enum_helpers);
@@ -1437,6 +1622,7 @@ int main(void) {
     RUN_TEST(test_live_curl_cancel_zero_garbage);
     RUN_TEST(test_privacy_fail_closed);
     RUN_TEST(test_ytdlp_parsers);
+    RUN_TEST(test_quality_filtering_and_video_rename_suffix);
     RUN_TEST(test_state_management);
     RUN_TEST(test_native_messaging_and_ipc);
     RUN_TEST(test_ipc_socket_split_writes);

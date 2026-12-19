@@ -21,6 +21,14 @@ typedef struct {
 bool ytdlp_is_valid_url(const char *url);
 bool ytdlp_has_binary(const char *name);
 const char *ytdlp_format_for_quality(kdown_quality_t q, bool has_ffmpeg);
+int ytdlp_quality_max_height(kdown_quality_t q);
+bool ytdlp_candidate_is_audio_only(const kdown_candidate_t *cand);
+int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only);
+bool ytdlp_quality_available(kdown_quality_t q, int max_height, bool audio_only);
+kdown_quality_t ytdlp_clamp_quality(kdown_quality_t q, int max_height, bool audio_only);
+void ytdlp_candidate_rename_suffix(const kdown_candidate_t *cand,
+                                   kdown_quality_t q,
+                                   char *out_ext, size_t out_cap);
 bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
                             kdown_candidate_t *out);
 bool ytdlp_parse_progress_line(const char *line, kdown_dl_t *dl);

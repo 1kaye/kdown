@@ -217,6 +217,17 @@ static void prop_fuzz_ytdlp(void) {
         if (ytdlp_parse_probe_line(buf, "https://example.com/f", &cand)) {
             assert(ytdlp_is_valid_url(cand.url));
             assert(cand.title[0] != '\0');
+            assert(cand.max_height >= 0 && cand.max_height <= 16384);
+            assert(strcmp(cand.ext, "ext") != 0);
+            char suf[KDOWN_MAX_EXT + 2];
+            ytdlp_candidate_rename_suffix(&cand, (kdown_quality_t)rng_u32(QUAL_COUNT),
+                                          suf, sizeof(suf));
+            if (suf[0] != '\0') {
+                assert(suf[0] == '.');
+                assert(strcmp(suf, ".ext") != 0);
+                assert(strchr(suf, '%') == NULL);
+                assert(strchr(suf, '/') == NULL);
+            }
         }
 
         memset(&dl, 0, sizeof(dl));

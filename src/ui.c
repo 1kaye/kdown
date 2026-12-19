@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "ytdlp.h"
 
 #include <limits.h>
 #include <math.h>
@@ -405,22 +406,30 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
     L->pick_act_y = L->bot_y - L->pick_act_h;
 
     if (!is_file_picker) {
+        bool audio_only = false;
+        int max_h = ytdlp_picker_max_height(st, &audio_only);
         int pill_h = 24 * sc;
         if (pill_h > L->pick_hdr_h - 4 * sc) pill_h = L->pick_hdr_h - 4 * sc;
         int pill_y = L->pick_hdr_y + (L->pick_hdr_h - pill_h) / 2;
         int pill_gap = 6 * sc;
         int pill_pad = 8 * sc;
         int total_pills_w = 0;
-        int pill_ws[QUAL_COUNT];
+        int pill_ws[QUAL_COUNT] = {0};
+        bool pill_vis[QUAL_COUNT] = {false};
+        int vis_count = 0;
         for (int i = 0; i < QUAL_COUNT; i++) {
+            if (!ytdlp_quality_available((kdown_quality_t)i, max_h, audio_only)) continue;
             const char *lbl = kdown_quality_label((kdown_quality_t)i);
             pill_ws[i] = kbit_font_text_width(lbl, sc) + 2 * pill_pad;
+            pill_vis[i] = true;
             total_pills_w += pill_ws[i];
-            if (i + 1 < QUAL_COUNT) total_pills_w += pill_gap;
+            if (vis_count > 0) total_pills_w += pill_gap;
+            vis_count++;
         }
         int px = w - L->pad_x - total_pills_w;
         if (px < L->pad_x) px = L->pad_x;
         for (int i = 0; i < QUAL_COUNT; i++) {
+            if (!pill_vis[i]) continue;
             if (pill_h > 0 && px + pill_ws[i] <= w - L->pad_x) {
                 L->qual_pills[i] = (kbit_rect_t){ px, pill_y, pill_ws[i], pill_h };
             }
@@ -599,6 +608,7 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
         return;
     }
 
+    char hint_buf[128];
     const char *hint = "";
     if (st->edit_target == EDIT_PICKER_NAME) {
         hint = "Type to replace   Ctrl+A/C/X/V   Enter save   Esc cancel";
@@ -612,7 +622,16 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
         if (st->picker_kind == DL_KIND_FILE) {
             hint = "Enter download   n rename file   d override folder   Esc cancel";
         } else {
-            hint = "Space toggle   1-5 quality   n rename   d folder   Enter download   j/k move   Esc cancel";
+            bool audio_only = false;
+            int max_h = ytdlp_picker_max_height(st, &audio_only);
+            int avail_q = 0;
+            for (int i = 0; i < QUAL_COUNT; i++) {
+                if (ytdlp_quality_available((kdown_quality_t)i, max_h, audio_only)) avail_q++;
+            }
+            snprintf(hint_buf, sizeof(hint_buf),
+                     "Space toggle   1-%d quality   n rename   d folder   Enter download   j/k move   Esc cancel",
+                     avail_q > 0 ? avail_q : 1);
+            hint = hint_buf;
         }
     } else if (st->mode == MODE_SETTINGS) {
         hint = "Enter change/toggle   e edit inline   a add rule   x delete rule   j/k move   Esc back";
@@ -1044,9 +1063,18 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
     kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_hdr_y, c->w, L->pick_hdr_h }, t->sub_bg);
     kbit_draw_hline(c, 0, L->pick_hdr_y + L->pick_hdr_h - sc, c->w, t->hairline, sc);
 
+    bool audio_only = false;
+    int max_h = ytdlp_picker_max_height(st, &audio_only);
+    kdown_quality_t active_q = ytdlp_clamp_quality(st->quality, max_h, audio_only);
+
     int hty = L->pick_hdr_y + (L->pick_hdr_h - KBIT_FONT_H * sc) / 2;
-    int hdr_left_max = (L->qual_pills[0].w > 0 ? L->qual_pills[0].x : c->w - L->pad_x) -
-                       L->pad_x - 12 * sc;
+    int pills_left = c->w - L->pad_x;
+    for (int i = 0; i < QUAL_COUNT; i++) {
+        if (L->qual_pills[i].w > 0 && L->qual_pills[i].x < pills_left) {
+            pills_left = L->qual_pills[i].x;
+        }
+    }
+    int hdr_left_max = pills_left - L->pad_x - 12 * sc;
     if (hdr_left_max > 0) {
         kbit_draw_text_clipped(c, L->pad_x, hty, hdr_left_max,
                                "Select video(s) to download", t->text_pri);
@@ -1059,7 +1087,7 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
         char pid[24];
         snprintf(pid, sizeof(pid), "qual_pill_%d", i);
         bool hov = reg_region(ui, pid, lbl, r, false, hit, HIT_QUALITY_PILL, i);
-        draw_pill_btn(c, t, r, lbl, st->quality == (kdown_quality_t)i, hov, false);
+        draw_pill_btn(c, t, r, lbl, active_q == (kdown_quality_t)i, hov, false);
     }
 
     /* Slim destination / rename sub-strip */
@@ -1196,7 +1224,7 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
     size_t sel_cnt = kdown_state_selected_cand_count(st);
     char info[96];
     snprintf(info, sizeof(info), "%zu selected  (%zu found)  [%s]",
-             sel_cnt, st->cand_count, kdown_quality_label(st->quality));
+             sel_cnt, st->cand_count, kdown_quality_label(active_q));
     render_picker_footer(ui, L, st, info, sel_cnt > 0, hit);
 }
 

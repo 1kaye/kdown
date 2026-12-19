@@ -335,6 +335,225 @@ static size_t split_tabs(char *s, char **fields, size_t max_fields) {
     return n;
 }
 
+static bool is_known_audio_ext(const char *ext) {
+    static const char *const k_audio_exts[] = {
+        "mp3", "m4a", "opus", "ogg", "flac", "wav", "aac", "weba"
+    };
+    if (!ext || !*ext) return false;
+    for (size_t i = 0; i < sizeof(k_audio_exts) / sizeof(k_audio_exts[0]); i++) {
+        if (strcasecmp(ext, k_audio_exts[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_known_video_ext(const char *ext) {
+    static const char *const k_video_exts[] = {
+        "mp4", "mkv", "webm", "mov", "avi", "flv", "m4v", "ogv", "ts", "3gp"
+    };
+    if (!ext || !*ext) return false;
+    for (size_t i = 0; i < sizeof(k_video_exts) / sizeof(k_video_exts[0]); i++) {
+        if (strcasecmp(ext, k_video_exts[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool normalize_media_ext(const char *raw, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!raw || !out || cap < 2) return false;
+    if (is_na_field(raw)) return false;
+
+    char norm[KDOWN_MAX_EXT];
+    if (!rules_normalize_ext(raw, norm, sizeof(norm))) return false;
+    /* Reject literal template placeholders or non-media suffixes */
+    if (strcmp(norm, "ext") == 0 || strcmp(norm, "na") == 0 ||
+        strcmp(norm, "none") == 0 || strcmp(norm, "null") == 0 ||
+        strcmp(norm, "unknown_video") == 0 || strcmp(norm, "mhtml") == 0) {
+        return false;
+    }
+    if (!is_known_video_ext(norm) && !is_known_audio_ext(norm)) {
+        return false;
+    }
+    snprintf(out, cap, "%s", norm);
+    return true;
+}
+
+static bool extract_url_media_ext(const char *url, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!url || !*url || !out || cap < 2) return false;
+    char fname[KDOWN_MAX_TITLE];
+    rules_filename_from_url(url, fname, sizeof(fname));
+    const char *dot = strrchr(fname, '.');
+    if (!dot || dot == fname || !dot[1]) return false;
+    return normalize_media_ext(dot + 1, out, cap);
+}
+
+static int parse_height_int(const char *s) {
+    if (!s || !*s || is_na_field(s)) return 0;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!isdigit((unsigned char)*s)) return 0;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || errno != 0 || v <= 0 || v > 16384) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0' && *end != 'p' && *end != 'P') return 0;
+    return (int)v;
+}
+
+static int parse_height_from_resolution(const char *res) {
+    if (!res || !*res || is_na_field(res)) return 0;
+    if (strcasecmp(res, "audio only") == 0 || strcasecmp(res, "audio") == 0) return 0;
+
+    /* Format "WxH" (e.g. "1280x720", "720x1280") */
+    const char *xp = strchr(res, 'x');
+    if (!xp) xp = strchr(res, 'X');
+    if (xp && xp > res && isdigit((unsigned char)xp[1])) {
+        const char *p = xp + 1;
+        long h = 0;
+        while (isdigit((unsigned char)*p)) {
+            h = h * 10 + (*p - '0');
+            if (h > 16384) return 0;
+            p++;
+        }
+        if (h > 0) return (int)h;
+    }
+
+    /* Format "720p", "1080p60" */
+    const char *p = res;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (isdigit((unsigned char)*p)) {
+        long h = 0;
+        while (isdigit((unsigned char)*p)) {
+            h = h * 10 + (*p - '0');
+            if (h > 16384) return 0;
+            p++;
+        }
+        if (h > 0 && (*p == 'p' || *p == 'P')) return (int)h;
+    }
+    return 0;
+}
+
+int ytdlp_quality_max_height(kdown_quality_t q) {
+    switch (q) {
+        case QUAL_1080P: return 1080;
+        case QUAL_720P:  return 720;
+        case QUAL_480P:  return 480;
+        default:         return 0;
+    }
+}
+
+bool ytdlp_candidate_is_audio_only(const kdown_candidate_t *cand) {
+    if (!cand || cand->max_height > 0) return false;
+    if (cand->format_summary[0] &&
+        (strcasecmp(cand->format_summary, "audio only") == 0 ||
+         strcasecmp(cand->format_summary, "audio") == 0)) {
+        return true;
+    }
+    if (cand->ext[0] && is_known_audio_ext(cand->ext)) {
+        return true;
+    }
+    return false;
+}
+
+int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only) {
+    if (out_audio_only) *out_audio_only = false;
+    if (!st || st->cand_count == 0 || st->picker_kind != DL_KIND_MEDIA) return 0;
+
+    bool any_selected = false;
+    for (size_t i = 0; i < st->cand_count; i++) {
+        if (st->cands[i].kind == DL_KIND_MEDIA && st->cands[i].selected) {
+            any_selected = true;
+            break;
+        }
+    }
+
+    int best_h = 0;
+    bool saw_audio = false;
+    bool saw_any = false;
+
+    for (size_t i = 0; i < st->cand_count; i++) {
+        const kdown_candidate_t *c = &st->cands[i];
+        if (c->kind != DL_KIND_MEDIA) continue;
+        if (any_selected) {
+            if (!c->selected) continue;
+        } else {
+            size_t focus = (st->cand_sel < st->cand_count) ? st->cand_sel : 0;
+            if (i != focus) continue;
+        }
+        saw_any = true;
+        int h = c->max_height > 0 ? c->max_height
+                                  : parse_height_from_resolution(c->format_summary);
+        if (h > 0) {
+            if (h > best_h) best_h = h;
+        } else if (ytdlp_candidate_is_audio_only(c)) {
+            saw_audio = true;
+        } else {
+            /* At least one selected candidate has unknown resolution -> show all presets */
+            return 0;
+        }
+    }
+
+    if (!saw_any) return 0;
+    if (best_h > 0) return best_h;
+    if (saw_audio && out_audio_only) *out_audio_only = true;
+    return 0;
+}
+
+bool ytdlp_quality_available(kdown_quality_t q, int max_height, bool audio_only) {
+    if (q == QUAL_BEST || q == QUAL_AUDIO) return true;
+    int cap = ytdlp_quality_max_height(q);
+    if (cap <= 0) return false;
+    if (audio_only) return false;
+    if (max_height <= 0) return true; /* Unknown height -> graceful fallback */
+    return cap <= max_height;
+}
+
+kdown_quality_t ytdlp_clamp_quality(kdown_quality_t q, int max_height, bool audio_only) {
+    if (q < QUAL_COUNT && ytdlp_quality_available(q, max_height, audio_only)) {
+        return q;
+    }
+    return QUAL_BEST;
+}
+
+void ytdlp_candidate_rename_suffix(const kdown_candidate_t *cand,
+                                   kdown_quality_t q,
+                                   char *out_ext, size_t out_cap) {
+    if (!out_ext || out_cap == 0) return;
+    out_ext[0] = '\0';
+    if (!cand || cand->kind != DL_KIND_MEDIA) return;
+
+    char norm[KDOWN_MAX_EXT];
+    norm[0] = '\0';
+    bool from_url = false;
+    if (!normalize_media_ext(cand->ext, norm, sizeof(norm))) {
+        if (extract_url_media_ext(cand->url, norm, sizeof(norm))) {
+            from_url = true;
+        }
+    }
+    if (!norm[0]) return;
+
+    bool audio_only = ytdlp_candidate_is_audio_only(cand);
+    if (q == QUAL_AUDIO) {
+        /* For videos, ba/b picks an audio stream whose container may differ from
+         * the probed video container. Only lock when the candidate is audio-only. */
+        if (audio_only && is_known_audio_ext(norm)) {
+            snprintf(out_ext, out_cap, ".%s", norm);
+        }
+        return;
+    }
+
+    int qcap = ytdlp_quality_max_height(q);
+    int ch = cand->max_height > 0 ? cand->max_height
+                                  : parse_height_from_resolution(cand->format_summary);
+    /* Container is exact when downloading Best, matching/exceeding max_height,
+     * or referencing a direct media file URL. Lower height caps may select a
+     * different container format before download, so omit the locked suffix. */
+    if (q == QUAL_BEST || from_url || cand->source == CAND_SRC_DOM ||
+        (ch > 0 && qcap >= ch)) {
+        snprintf(out_ext, out_cap, ".%s", norm);
+    }
+}
+
 bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
                             kdown_candidate_t *out) {
     if (!line || !out) return false;
@@ -349,9 +568,9 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
         buf[--blen] = '\0';
     }
 
-    /* Fields: title \t webpage_url \t url \t duration_string \t resolution \t id */
-    char *f[6] = {0};
-    size_t nf = split_tabs(buf, f, 6);
+    /* Fields: title \t webpage_url \t url \t duration_string \t resolution \t id [\t height [\t ext]] */
+    char *f[8] = {0};
+    size_t nf = split_tabs(buf, f, 8);
     if (nf < 2) return false;
 
     memset(out, 0, sizeof(*out));
@@ -364,6 +583,8 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     const char *raw_dur   = (nf > 3) ? f[3] : "";
     const char *raw_res   = (nf > 4) ? f[4] : "";
     const char *raw_id    = (nf > 5) ? f[5] : "";
+    const char *raw_h     = (nf > 6) ? f[6] : "";
+    const char *raw_ext   = (nf > 7) ? f[7] : "";
 
     const char *chosen_url = NULL;
     if (!is_na_field(raw_wurl) && ytdlp_is_valid_url(raw_wurl)) {
@@ -392,6 +613,13 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     }
     if (!is_na_field(raw_res)) {
         trim_copy(raw_res, out->format_summary, sizeof(out->format_summary));
+    }
+    out->max_height = parse_height_int(raw_h);
+    if (out->max_height == 0 && out->format_summary[0]) {
+        out->max_height = parse_height_from_resolution(out->format_summary);
+    }
+    if (!normalize_media_ext(raw_ext, out->ext, sizeof(out->ext))) {
+        extract_url_media_ext(out->url, out->ext, sizeof(out->ext));
     }
     return true;
 }
@@ -737,7 +965,7 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
         argv[argc++] = proxy_buf;
     }
     argv[argc++] = "--print";
-    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s";
+    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s\t%(height)s\t%(ext)s";
     argv[argc++] = "--";
     argv[argc++] = (char *)url;
     argv[argc] = NULL;
@@ -830,6 +1058,7 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
             snprintf(dom.url, sizeof(dom.url), "%s", p->extra_urls[i]);
             title_from_url(p->extra_urls[i], dom.title, sizeof(dom.title));
             snprintf(dom.format_summary, sizeof(dom.format_summary), "page media");
+            extract_url_media_ext(dom.url, dom.ext, sizeof(dom.ext));
             dom.source = CAND_SRC_DOM;
             dom.kind = DL_KIND_MEDIA;
             rules_resolve_dir(&st->settings, DL_KIND_MEDIA, st->quality, NULL, dom.url,
@@ -845,6 +1074,9 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
             st->probe_err[0] = '\0';
             st->picker_kind = DL_KIND_MEDIA;
             st->mode = MODE_PICKER;
+            bool audio_only = false;
+            int max_h = ytdlp_picker_max_height(st, &audio_only);
+            st->quality = ytdlp_clamp_quality(st->quality, max_h, audio_only);
         } else {
             /* Only fall back to direct file download if the URL actually looks
              * like a downloadable file (never offer raw HTML webpages like GitHub). */
