@@ -11,12 +11,15 @@
       border-radius: 0;
     }
     html, body {
-      width: 268px;
+      width: 288px;
       background: #000000;
       color: #e6e6e6;
       font-family: monospace;
       font-size: 12px;
       line-height: 1.4;
+      border: 0;
+      border-radius: 0;
+      overflow: hidden;
       user-select: none;
     }
     .topbar {
@@ -56,66 +59,84 @@
       letter-spacing: 0.6px;
       margin-bottom: 8px;
     }
-    .radio-group {
+    .toggle-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px;
+      border: 1px solid #1c1c1c;
+      border-left: 2px solid #2a2a2a;
+      background: #060606;
+      color: inherit;
+      font-family: monospace;
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .toggle-row:hover {
+      background: #111111;
+      border-color: #3a3a3a;
+      border-left-color: #555555;
+    }
+    .toggle-row.on {
+      background: #141414;
+      border-color: #2c2c2c;
+      border-left-color: #ffffff;
+    }
+    .toggle-row.on:hover {
+      background: #1a1a1a;
+      border-color: #444444;
+      border-left-color: #ffffff;
+    }
+    .toggle-row:focus-visible,
+    .btn:focus-visible {
+      outline: 1px solid #ffffff;
+      outline-offset: -1px;
+    }
+    .toggle-text {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 1px;
+      min-width: 0;
+      flex: 1;
     }
-    .radio-row {
-      display: flex;
-      align-items: flex-start;
-      gap: 8px;
-      padding: 7px 8px;
-      border: 1px solid #1c1c1c;
-      border-left: 2px solid #1c1c1c;
-      background: #060606;
-      cursor: pointer;
+    .toggle-label {
+      color: #b8b8b8;
+      font-weight: 600;
     }
-    .radio-row:hover {
-      background: #111111;
-      border-color: #2e2e2e;
+    .toggle-row.on .toggle-label {
+      color: #ffffff;
     }
-    .radio-row.selected {
-      background: #161616;
-      border-color: #2a2a2a;
-      border-left: 2px solid #ffffff;
+    .toggle-desc {
+      font-size: 10px;
+      color: #787878;
     }
-    .radio-row input[type="radio"] {
-      appearance: none;
-      -webkit-appearance: none;
-      width: 12px;
-      height: 12px;
-      margin-top: 2px;
-      flex-shrink: 0;
-      border: 1px solid #666666;
-      background: #000000;
+    .switch {
       position: relative;
-      cursor: pointer;
+      width: 30px;
+      height: 16px;
+      flex-shrink: 0;
+      border: 1px solid #555555;
+      background: #000000;
     }
-    .radio-row input[type="radio"]:checked {
-      border-color: #ffffff;
-    }
-    .radio-row input[type="radio"]:checked::after {
+    .switch::after {
       content: "";
       position: absolute;
       top: 2px;
       left: 2px;
-      width: 6px;
-      height: 6px;
+      width: 10px;
+      height: 10px;
+      background: #666666;
+    }
+    .toggle-row.on .switch {
+      border-color: #ffffff;
+      background: #181818;
+    }
+    .toggle-row.on .switch::after {
+      left: 16px;
       background: #ffffff;
-    }
-    .radio-text {
-      display: flex;
-      flex-direction: column;
-      gap: 1px;
-    }
-    .radio-label {
-      color: #e6e6e6;
-      font-weight: 600;
-    }
-    .radio-desc {
-      font-size: 10px;
-      color: #787878;
     }
     .note {
       margin-top: 8px;
@@ -181,22 +202,20 @@
 
   <div class="section">
     <div class="section-title">Download Watcher (Links)</div>
-    <div class="radio-group" role="radiogroup" aria-label="Download watcher">
-      <label id="row-on" class="radio-row">
-        <input type="radio" name="watcher" value="on" id="watcher-on">
-        <span class="radio-text">
-          <span class="radio-label">Active</span>
-          <span class="radio-desc">Auto-send file downloads to kdown</span>
-        </span>
-      </label>
-      <label id="row-off" class="radio-row">
-        <input type="radio" name="watcher" value="off" id="watcher-off">
-        <span class="radio-text">
-          <span class="radio-label">Inactive</span>
-          <span class="radio-desc">Keep browser downloads in Firefox</span>
-        </span>
-      </label>
-    </div>
+    <button
+      id="watcher-toggle"
+      class="toggle-row"
+      type="button"
+      role="switch"
+      aria-checked="false"
+      aria-describedby="watcher-desc"
+    >
+      <span class="toggle-text">
+        <span id="watcher-label" class="toggle-label">Inactive</span>
+        <span id="watcher-desc" class="toggle-desc">Keep browser downloads in Firefox</span>
+      </span>
+      <span class="switch" aria-hidden="true"></span>
+    </button>
     <div class="note">Right-click &amp; video grab (yt-dlp) always stay enabled.</div>
   </div>
 

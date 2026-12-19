@@ -1,13 +1,15 @@
 (() => {
   "use strict";
 
-  const radioOn = document.getElementById("watcher-on");
-  const radioOff = document.getElementById("watcher-off");
-  const rowOn = document.getElementById("row-on");
-  const rowOff = document.getElementById("row-off");
+  const toggleBtn = document.getElementById("watcher-toggle");
+  const toggleLabel = document.getElementById("watcher-label");
+  const toggleDesc = document.getElementById("watcher-desc");
   const badge = document.getElementById("watcher-badge");
   const btnGrab = document.getElementById("btn-grab");
   const statusEl = document.getElementById("status");
+
+  let watcherEnabled = false;
+  let saving = false;
 
   function setStatus(text, kind) {
     statusEl.textContent = text;
@@ -16,10 +18,13 @@
 
   function applyState(enabled) {
     const on = Boolean(enabled);
-    radioOn.checked = on;
-    radioOff.checked = !on;
-    rowOn.classList.toggle("selected", on);
-    rowOff.classList.toggle("selected", !on);
+    watcherEnabled = on;
+    toggleBtn.setAttribute("aria-checked", on ? "true" : "false");
+    toggleBtn.classList.toggle("on", on);
+    toggleLabel.textContent = on ? "Active" : "Inactive";
+    toggleDesc.textContent = on
+      ? "Auto-send file downloads to kdown"
+      : "Keep browser downloads in Firefox";
     badge.textContent = on ? "WATCHER ON" : "WATCHER OFF";
     badge.classList.toggle("on", on);
   }
@@ -34,6 +39,9 @@
   }
 
   async function updateWatcher(enabled) {
+    if (saving) return;
+    saving = true;
+    const prev = watcherEnabled;
     applyState(enabled);
     try {
       const resp = await browser.runtime.sendMessage({
@@ -47,16 +55,15 @@
         active ? "ok" : ""
       );
     } catch (_) {
+      applyState(prev);
       setStatus("Failed to save setting", "err");
+    } finally {
+      saving = false;
     }
   }
 
-  radioOn.addEventListener("change", () => {
-    if (radioOn.checked) updateWatcher(true);
-  });
-
-  radioOff.addEventListener("change", () => {
-    if (radioOff.checked) updateWatcher(false);
+  toggleBtn.addEventListener("click", () => {
+    updateWatcher(!watcherEnabled);
   });
 
   btnGrab.addEventListener("click", async () => {
