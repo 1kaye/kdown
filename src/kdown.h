@@ -35,12 +35,46 @@ typedef enum {
 
 typedef enum {
     QUAL_BEST = 0,
+    QUAL_2160P,
+    QUAL_1440P,
     QUAL_1080P,
     QUAL_720P,
     QUAL_480P,
     QUAL_AUDIO,
     QUAL_COUNT
 } kdown_quality_t;
+
+typedef enum {
+    VID_FMT_AUTO = 0,
+    VID_FMT_MP4,
+    VID_FMT_MKV,
+    VID_FMT_WEBM,
+    VID_FMT_COUNT
+} kdown_video_fmt_t;
+
+typedef enum {
+    AUD_FMT_ORIG = 0,
+    AUD_FMT_MP3,
+    AUD_FMT_M4A,
+    AUD_FMT_OPUS,
+    AUD_FMT_FLAC,
+    AUD_FMT_COUNT
+} kdown_audio_fmt_t;
+
+typedef enum {
+    SUB_OFF = 0,
+    SUB_SAVE,
+    SUB_EMBED,
+    SUB_COUNT
+} kdown_sub_mode_t;
+
+typedef struct {
+    kdown_video_fmt_t video_fmt;
+    kdown_audio_fmt_t audio_fmt;
+    kdown_sub_mode_t  sub_mode;
+    bool              embed_metadata;
+    bool              embed_thumbnail;
+} kdown_dl_opts_t;
 
 typedef enum {
     DL_QUEUED = 0,
@@ -133,6 +167,10 @@ typedef struct {
     char format_summary[KDOWN_MAX_STR];
     char ext[KDOWN_MAX_EXT]; /* container ext without dot (e.g. "mp4"), "" if unknown */
     int max_height;          /* max video height in px (0 = unknown) */
+    int fps;                 /* video frame rate (0 = unknown) */
+    char codec[24];          /* normalized video codec label (e.g. "AV1", "VP9", "H.264") */
+    uint64_t filesize_bytes; /* exact or approximate size in bytes (0 = unknown) */
+    char size_str[24];       /* human-readable size (e.g. "142.3 MiB") */
     kdown_cand_source_t source;
     kdown_dl_kind_t kind;
     bool selected;
@@ -151,6 +189,7 @@ typedef struct {
     char tmp_dir[KDOWN_MAX_PATH];         /* yt-dlp: <dest_dir>/.kdown-tmp-<id> */
     char rule_label[KDOWN_MAX_RULE_LABEL];
     kdown_quality_t quality;
+    kdown_dl_opts_t opts;
     float percent;
     char speed_str[KDOWN_MAX_STR];
     char eta_str[KDOWN_MAX_STR];
@@ -178,6 +217,10 @@ typedef struct {
     size_t cand_scroll;
     int cand_scroll_px;
     kdown_quality_t quality;
+    kdown_dl_opts_t dl_opts;
+    bool picker_opts_open;
+    bool has_ffmpeg;
+    bool has_ffmpeg_checked;
     kdown_dl_kind_t picker_kind;
     char picker_dest_override[KDOWN_MAX_PATH];
 
@@ -225,6 +268,13 @@ typedef enum {
     HIT_DL_ROW,
     HIT_CAND_ROW,
     HIT_QUALITY_PILL,
+    HIT_VIDEO_FMT_PILL,
+    HIT_AUDIO_FMT_PILL,
+    HIT_OPTIONS_TOGGLE,
+    HIT_SUB_MODE_PILL,
+    HIT_META_TOGGLE,
+    HIT_THUMB_TOGGLE,
+    HIT_SELECT_ALL_BTN,
     HIT_DOWNLOAD_BTN,
     HIT_CANCEL_BTN,
     HIT_SETTINGS_ROW,
@@ -241,10 +291,19 @@ typedef struct {
     int index;
 } kdown_hit_t;
 
-/* Quality, kind, category, privacy & status helpers (pure C, implemented in core) */
+/* Quality, format, options, kind, category, privacy & status helpers (pure C) */
 const char *kdown_quality_label(kdown_quality_t q);
 const char *kdown_quality_key(kdown_quality_t q);
 bool kdown_quality_parse(const char *s, kdown_quality_t *out);
+const char *kdown_video_fmt_label(kdown_video_fmt_t f);
+const char *kdown_video_fmt_ext(kdown_video_fmt_t f);
+const char *kdown_audio_fmt_label(kdown_audio_fmt_t f);
+const char *kdown_audio_fmt_ext(kdown_audio_fmt_t f);
+const char *kdown_sub_mode_label(kdown_sub_mode_t m);
+void kdown_dl_opts_default(kdown_dl_opts_t *opts);
+int kdown_dl_opts_active_count(const kdown_dl_opts_t *opts);
+void kdown_dl_opts_summary(kdown_quality_t q, const kdown_dl_opts_t *opts,
+                           char *out, size_t cap);
 const char *kdown_dl_status_label(kdown_dl_status_t st);
 const char *kdown_dl_kind_label(kdown_dl_kind_t kind);
 const char *kdown_cat_label(kdown_cat_t cat);

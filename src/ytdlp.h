@@ -17,6 +17,11 @@ typedef struct {
     bool active;
 } ytdlp_probe_t;
 
+typedef struct {
+    char *argv[48];
+    int argc;
+} ytdlp_argv_t;
+
 /* Pure helpers (testable without subprocesses) */
 bool ytdlp_is_valid_url(const char *url);
 bool ytdlp_has_binary(const char *name);
@@ -26,12 +31,24 @@ bool ytdlp_candidate_is_audio_only(const kdown_candidate_t *cand);
 int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only);
 bool ytdlp_quality_available(kdown_quality_t q, int max_height, bool audio_only);
 kdown_quality_t ytdlp_clamp_quality(kdown_quality_t q, int max_height, bool audio_only);
+void ytdlp_candidate_rename_suffix_ex(const kdown_candidate_t *cand,
+                                      kdown_quality_t q,
+                                      const kdown_dl_opts_t *opts,
+                                      char *out_ext, size_t out_cap);
 void ytdlp_candidate_rename_suffix(const kdown_candidate_t *cand,
                                    kdown_quality_t q,
                                    char *out_ext, size_t out_cap);
+void ytdlp_format_candidate_detail(const kdown_candidate_t *cand,
+                                   char *out, size_t cap);
 bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
                             kdown_candidate_t *out);
 bool ytdlp_parse_progress_line(const char *line, kdown_dl_t *dl);
+bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
+                         bool use_proxy, const char *proxy_url,
+                         const char *home_arg, const char *temp_arg,
+                         const char *out_tmpl,
+                         ytdlp_argv_t *out,
+                         char *err_buf, size_t err_cap);
 
 /* Non-blocking probe lifecycle */
 void ytdlp_probe_init(ytdlp_probe_t *p);

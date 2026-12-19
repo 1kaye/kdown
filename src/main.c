@@ -438,7 +438,7 @@ static void begin_filename_edit(kdown_app_t *app) {
         /* Derive the real media container extension when known; otherwise leave empty
          * (no fake ".ext" suffix pill). yt-dlp still appends ".%(ext)s" on download. */
         clamp_picker_quality(st);
-        ytdlp_candidate_rename_suffix(cand, st->quality, ext, sizeof(ext));
+        ytdlp_candidate_rename_suffix_ex(cand, st->quality, &st->dl_opts, ext, sizeof(ext));
         if (ext[0]) {
             size_t clen = strlen(cur);
             size_t elen = strlen(ext);
@@ -713,12 +713,14 @@ static void start_selected_downloads(kdown_app_t *app) {
     }
     pump_downloads_if_ready(app);
     if (added > 0) {
-        char msg[80];
+        char msg[160];
         if (was_file) {
             snprintf(msg, sizeof(msg), "Queued %d file download%s", added, added == 1 ? "" : "s");
         } else {
+            char sum[96];
+            kdown_dl_opts_summary(st->quality, &st->dl_opts, sum, sizeof(sum));
             snprintf(msg, sizeof(msg), "Queued %d download%s (%s)",
-                     added, added == 1 ? "" : "s", kdown_quality_label(st->quality));
+                     added, added == 1 ? "" : "s", sum);
         }
         set_status(app, msg, 2500);
     }
@@ -832,6 +834,43 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
                 }
             }
             break;
+        case HIT_VIDEO_FMT_PILL:
+            if (hit.index >= 0 && hit.index < VID_FMT_COUNT) {
+                st->dl_opts.video_fmt = (kdown_video_fmt_t)hit.index;
+                mark_dirty(app);
+            }
+            break;
+        case HIT_AUDIO_FMT_PILL:
+            if (hit.index >= 0 && hit.index < AUD_FMT_COUNT) {
+                st->dl_opts.audio_fmt = (kdown_audio_fmt_t)hit.index;
+                mark_dirty(app);
+            }
+            break;
+        case HIT_OPTIONS_TOGGLE:
+            st->picker_opts_open = !st->picker_opts_open;
+            mark_dirty(app);
+            break;
+        case HIT_SUB_MODE_PILL:
+            if (hit.index >= 0 && hit.index < SUB_COUNT) {
+                st->dl_opts.sub_mode = (kdown_sub_mode_t)hit.index;
+                mark_dirty(app);
+            }
+            break;
+        case HIT_META_TOGGLE:
+            st->dl_opts.embed_metadata = !st->dl_opts.embed_metadata;
+            mark_dirty(app);
+            break;
+        case HIT_THUMB_TOGGLE:
+            st->dl_opts.embed_thumbnail = !st->dl_opts.embed_thumbnail;
+            mark_dirty(app);
+            break;
+        case HIT_SELECT_ALL_BTN: {
+            bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
+            for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
+            refresh_picker_media_destinations(app);
+            mark_dirty(app);
+            break;
+        }
         case HIT_CAND_ROW:
             if (hit.index >= 0 && (size_t)hit.index < st->cand_count) {
                 st->cand_sel = (size_t)hit.index;
@@ -1124,7 +1163,39 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
                 return;
             }
-            if (sym >= XKB_KEY_1 && sym <= XKB_KEY_5) {
+            if (sym == XKB_KEY_f || sym == XKB_KEY_F) {
+                if (st->quality == QUAL_AUDIO) {
+                    st->dl_opts.audio_fmt =
+                        (kdown_audio_fmt_t)((st->dl_opts.audio_fmt + 1) % AUD_FMT_COUNT);
+                } else {
+                    st->dl_opts.video_fmt =
+                        (kdown_video_fmt_t)((st->dl_opts.video_fmt + 1) % VID_FMT_COUNT);
+                }
+                mark_dirty(app);
+                return;
+            }
+            if (sym == XKB_KEY_o || sym == XKB_KEY_O) {
+                st->picker_opts_open = !st->picker_opts_open;
+                mark_dirty(app);
+                return;
+            }
+            if (sym == XKB_KEY_c || sym == XKB_KEY_C) {
+                st->dl_opts.sub_mode =
+                    (kdown_sub_mode_t)((st->dl_opts.sub_mode + 1) % SUB_COUNT);
+                mark_dirty(app);
+                return;
+            }
+            if (sym == XKB_KEY_m || sym == XKB_KEY_M) {
+                st->dl_opts.embed_metadata = !st->dl_opts.embed_metadata;
+                mark_dirty(app);
+                return;
+            }
+            if (sym == XKB_KEY_t || sym == XKB_KEY_T) {
+                st->dl_opts.embed_thumbnail = !st->dl_opts.embed_thumbnail;
+                mark_dirty(app);
+                return;
+            }
+            if (sym >= XKB_KEY_1 && sym <= XKB_KEY_7) {
                 if (select_picker_quality_slot(st, (int)(sym - XKB_KEY_1))) {
                     refresh_picker_media_destinations(app);
                     mark_dirty(app);
@@ -1582,6 +1653,8 @@ int main(int argc, char **argv) {
     app.st.max_concurrent = app.cfg.max_concurrent;
     app.st.file_dialog = app.cfg.file_dialog;
     app.has_ffmpeg = ytdlp_has_binary("ffmpeg");
+    app.st.has_ffmpeg = app.has_ffmpeg;
+    app.st.has_ffmpeg_checked = true;
 
     if (!ipc_server_init(&app.ipc, NULL)) {
         if (sock_path[0] && ipc_send_line(sock_path, "RAISE\n", 6)) {

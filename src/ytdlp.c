@@ -23,6 +23,10 @@ void kdown_state_init(kdown_state_t *st) {
     memset(st, 0, sizeof(*st));
     st->mode = MODE_DOWNLOADS;
     st->quality = QUAL_BEST;
+    kdown_dl_opts_default(&st->dl_opts);
+    st->picker_opts_open = false;
+    st->has_ffmpeg = false;
+    st->has_ffmpeg_checked = false;
     st->picker_kind = DL_KIND_MEDIA;
     st->next_dl_id = 1;
     st->max_concurrent = 2;
@@ -140,6 +144,7 @@ kdown_dl_t *kdown_state_add_download(kdown_state_t *st, const char *url,
 
     dl->kind = DL_KIND_MEDIA;
     dl->quality = quality < QUAL_COUNT ? quality : QUAL_BEST;
+    dl->opts = st->dl_opts;
     snprintf(dl->url, sizeof(dl->url), "%s", url);
     if (title && *title) {
         snprintf(dl->title, sizeof(dl->title), "%s", title);
@@ -169,6 +174,7 @@ kdown_dl_t *kdown_state_add_file_download(kdown_state_t *st, const char *url,
 
     dl->kind = DL_KIND_FILE;
     dl->quality = QUAL_BEST;
+    kdown_dl_opts_default(&dl->opts);
     snprintf(dl->url, sizeof(dl->url), "%s", url);
 
     char safe[KDOWN_MAX_TITLE];
@@ -286,6 +292,8 @@ const char *ytdlp_format_for_quality(kdown_quality_t q, bool has_ffmpeg) {
     if (has_ffmpeg) {
         switch (q) {
             case QUAL_BEST:  return "bv*+ba/b";
+            case QUAL_2160P: return "bv*[height<=2160]+ba/b[height<=2160]/b";
+            case QUAL_1440P: return "bv*[height<=1440]+ba/b[height<=1440]/b";
             case QUAL_1080P: return "bv*[height<=1080]+ba/b[height<=1080]/b";
             case QUAL_720P:  return "bv*[height<=720]+ba/b[height<=720]/b";
             case QUAL_480P:  return "bv*[height<=480]+ba/b[height<=480]/b";
@@ -295,6 +303,8 @@ const char *ytdlp_format_for_quality(kdown_quality_t q, bool has_ffmpeg) {
     }
     switch (q) {
         case QUAL_BEST:  return "b";
+        case QUAL_2160P: return "b[height<=2160]/b";
+        case QUAL_1440P: return "b[height<=1440]/b";
         case QUAL_1080P: return "b[height<=1080]/b";
         case QUAL_720P:  return "b[height<=720]/b";
         case QUAL_480P:  return "b[height<=480]/b";
@@ -435,6 +445,8 @@ static int parse_height_from_resolution(const char *res) {
 
 int ytdlp_quality_max_height(kdown_quality_t q) {
     switch (q) {
+        case QUAL_2160P: return 2160;
+        case QUAL_1440P: return 1440;
         case QUAL_1080P: return 1080;
         case QUAL_720P:  return 720;
         case QUAL_480P:  return 480;
@@ -515,12 +527,30 @@ kdown_quality_t ytdlp_clamp_quality(kdown_quality_t q, int max_height, bool audi
     return QUAL_BEST;
 }
 
-void ytdlp_candidate_rename_suffix(const kdown_candidate_t *cand,
-                                   kdown_quality_t q,
-                                   char *out_ext, size_t out_cap) {
+void ytdlp_candidate_rename_suffix_ex(const kdown_candidate_t *cand,
+                                      kdown_quality_t q,
+                                      const kdown_dl_opts_t *opts,
+                                      char *out_ext, size_t out_cap) {
     if (!out_ext || out_cap == 0) return;
     out_ext[0] = '\0';
     if (!cand || cand->kind != DL_KIND_MEDIA) return;
+
+    /* Explicit audio format or video container always determines the real output suffix */
+    if (opts) {
+        if (q == QUAL_AUDIO) {
+            const char *aext = kdown_audio_fmt_ext(opts->audio_fmt);
+            if (aext[0]) {
+                snprintf(out_ext, out_cap, ".%s", aext);
+                return;
+            }
+        } else {
+            const char *vext = kdown_video_fmt_ext(opts->video_fmt);
+            if (vext[0]) {
+                snprintf(out_ext, out_cap, ".%s", vext);
+                return;
+            }
+        }
+    }
 
     char norm[KDOWN_MAX_EXT];
     norm[0] = '\0';
@@ -554,6 +584,138 @@ void ytdlp_candidate_rename_suffix(const kdown_candidate_t *cand,
     }
 }
 
+void ytdlp_candidate_rename_suffix(const kdown_candidate_t *cand,
+                                   kdown_quality_t q,
+                                   char *out_ext, size_t out_cap) {
+    ytdlp_candidate_rename_suffix_ex(cand, q, NULL, out_ext, out_cap);
+}
+
+static int parse_fps_int(const char *s) {
+    if (!s || !*s || is_na_field(s)) return 0;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!isdigit((unsigned char)*s)) return 0;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (end == s || errno != 0 || !isfinite(v) || v <= 0.0 || v > 1000.0) return 0;
+    return (int)(v + 0.5);
+}
+
+static uint64_t parse_filesize_bytes(const char *s) {
+    if (!s || !*s || is_na_field(s)) return 0;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!isdigit((unsigned char)*s)) return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == s || errno != 0 || v == 0) return 0;
+    /* Ignore trailing ".0" from float prints */
+    if (*end == '.') {
+        end++;
+        while (isdigit((unsigned char)*end)) end++;
+    }
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return 0;
+    return (uint64_t)v;
+}
+
+static void format_filesize_str(uint64_t bytes, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (bytes == 0) return;
+    double b = (double)bytes;
+    if (b >= 1024.0 * 1024.0 * 1024.0) {
+        snprintf(out, cap, "%.1f GiB", b / (1024.0 * 1024.0 * 1024.0));
+    } else if (b >= 1024.0 * 1024.0) {
+        snprintf(out, cap, "%.1f MiB", b / (1024.0 * 1024.0));
+    } else if (b >= 1024.0) {
+        snprintf(out, cap, "%.0f KiB", b / 1024.0);
+    } else {
+        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
+    }
+}
+
+static void normalize_codec_label(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !*raw || is_na_field(raw) || strcasecmp(raw, "none") == 0) return;
+    char tmp[64];
+    trim_copy(raw, tmp, sizeof(tmp));
+    if (!tmp[0] || is_na_field(tmp) || strcasecmp(tmp, "none") == 0) return;
+
+    if (strncasecmp(tmp, "av01", 4) == 0 || strcasecmp(tmp, "av1") == 0) {
+        snprintf(out, cap, "AV1");
+    } else if (strncasecmp(tmp, "vp09", 4) == 0 || strncasecmp(tmp, "vp9", 3) == 0) {
+        snprintf(out, cap, "VP9");
+    } else if (strncasecmp(tmp, "vp08", 4) == 0 || strncasecmp(tmp, "vp8", 3) == 0) {
+        snprintf(out, cap, "VP8");
+    } else if (strncasecmp(tmp, "avc1", 4) == 0 || strcasecmp(tmp, "h264") == 0 ||
+               strncasecmp(tmp, "h.264", 5) == 0) {
+        snprintf(out, cap, "H.264");
+    } else if (strncasecmp(tmp, "hev1", 4) == 0 || strncasecmp(tmp, "hvc1", 4) == 0 ||
+               strcasecmp(tmp, "hevc") == 0 || strcasecmp(tmp, "h265") == 0 ||
+               strncasecmp(tmp, "h.265", 5) == 0) {
+        snprintf(out, cap, "H.265");
+    } else {
+        /* Copy short prefix up to first '.' or max 10 chars, filtering non-printables */
+        size_t w = 0;
+        for (size_t i = 0; tmp[i] && tmp[i] != '.' && w + 1 < cap && w < 10; i++) {
+            unsigned char ch = (unsigned char)tmp[i];
+            if (ch >= 0x21 && ch < 0x7f) out[w++] = (char)ch;
+        }
+        out[w] = '\0';
+    }
+}
+
+static void append_detail(char *out, size_t cap, size_t *pos, const char *part) {
+    if (!out || !pos || !part || !part[0] || *pos + 1 >= cap) return;
+    int n = snprintf(out + *pos, cap - *pos, "%s%s", *pos > 0 ? " \xC2\xB7 " : "", part);
+    if (n > 0) {
+        size_t adv = (size_t)n;
+        if (*pos + adv >= cap) *pos = cap - 1;
+        else *pos += adv;
+    }
+}
+
+void ytdlp_format_candidate_detail(const kdown_candidate_t *cand,
+                                   char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!cand) return;
+
+    size_t pos = 0;
+    if (cand->format_summary[0]) {
+        append_detail(out, cap, &pos, cand->format_summary);
+    } else if (cand->max_height > 0) {
+        char hbuf[24];
+        snprintf(hbuf, sizeof(hbuf), "%dp", cand->max_height);
+        append_detail(out, cap, &pos, hbuf);
+    }
+    if (cand->fps > 0) {
+        char fbuf[24];
+        snprintf(fbuf, sizeof(fbuf), "%dfps", cand->fps);
+        append_detail(out, cap, &pos, fbuf);
+    }
+    if (cand->codec[0]) {
+        append_detail(out, cap, &pos, cand->codec);
+    }
+    if (cand->ext[0]) {
+        char ebuf[KDOWN_MAX_EXT];
+        size_t i = 0;
+        for (; cand->ext[i] && i + 1 < sizeof(ebuf); i++) {
+            ebuf[i] = (char)toupper((unsigned char)cand->ext[i]);
+        }
+        ebuf[i] = '\0';
+        append_detail(out, cap, &pos, ebuf);
+    }
+    if (cand->size_str[0]) {
+        append_detail(out, cap, &pos, cand->size_str);
+    }
+    if (pos == 0 && cand->url[0]) {
+        snprintf(out, cap, "%s", cand->url);
+    }
+}
+
 bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
                             kdown_candidate_t *out) {
     if (!line || !out) return false;
@@ -568,9 +730,10 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
         buf[--blen] = '\0';
     }
 
-    /* Fields: title \t webpage_url \t url \t duration_string \t resolution \t id [\t height [\t ext]] */
-    char *f[8] = {0};
-    size_t nf = split_tabs(buf, f, 8);
+    /* Fields: title \t webpage_url \t url \t duration_string \t resolution \t id
+     *         [\t height [\t ext [\t fps [\t vcodec [\t filesize]]]]] */
+    char *f[11] = {0};
+    size_t nf = split_tabs(buf, f, 11);
     if (nf < 2) return false;
 
     memset(out, 0, sizeof(*out));
@@ -585,6 +748,9 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     const char *raw_id    = (nf > 5) ? f[5] : "";
     const char *raw_h     = (nf > 6) ? f[6] : "";
     const char *raw_ext   = (nf > 7) ? f[7] : "";
+    const char *raw_fps   = (nf > 8) ? f[8] : "";
+    const char *raw_codec = (nf > 9) ? f[9] : "";
+    const char *raw_size  = (nf > 10) ? f[10] : "";
 
     const char *chosen_url = NULL;
     if (!is_na_field(raw_wurl) && ytdlp_is_valid_url(raw_wurl)) {
@@ -621,6 +787,10 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     if (!normalize_media_ext(raw_ext, out->ext, sizeof(out->ext))) {
         extract_url_media_ext(out->url, out->ext, sizeof(out->ext));
     }
+    out->fps = parse_fps_int(raw_fps);
+    normalize_codec_label(raw_codec, out->codec, sizeof(out->codec));
+    out->filesize_bytes = parse_filesize_bytes(raw_size);
+    format_filesize_str(out->filesize_bytes, out->size_str, sizeof(out->size_str));
     return true;
 }
 
@@ -965,7 +1135,7 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
         argv[argc++] = proxy_buf;
     }
     argv[argc++] = "--print";
-    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s\t%(height)s\t%(ext)s";
+    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s\t%(height)s\t%(ext)s\t%(fps)s\t%(vcodec)s\t%(filesize,filesize_approx)s";
     argv[argc++] = "--";
     argv[argc++] = (char *)url;
     argv[argc] = NULL;
@@ -1131,6 +1301,108 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
 
 /* ---- Non-blocking Downloads ---- */
 
+static bool argv_push(ytdlp_argv_t *a, const char *arg) {
+    if (!a || !arg || a->argc + 1 >= (int)(sizeof(a->argv) / sizeof(a->argv[0]))) {
+        return false;
+    }
+    a->argv[a->argc++] = (char *)arg;
+    return true;
+}
+
+bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
+                         bool use_proxy, const char *proxy_url,
+                         const char *home_arg, const char *temp_arg,
+                         const char *out_tmpl,
+                         ytdlp_argv_t *out,
+                         char *err_buf, size_t err_cap) {
+    if (!dl || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+
+    const kdown_dl_opts_t *opts = &dl->opts;
+    if (dl->quality == QUAL_AUDIO && opts->audio_fmt != AUD_FMT_ORIG && !has_ffmpeg) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "ffmpeg is required to convert audio to %s",
+                     kdown_audio_fmt_label(opts->audio_fmt));
+        }
+        return false;
+    }
+
+    const char *fmt = ytdlp_format_for_quality(dl->quality, has_ffmpeg);
+
+    bool ok = argv_push(out, "yt-dlp") &&
+              argv_push(out, "--newline") &&
+              argv_push(out, "--progress") &&
+              argv_push(out, "--no-colors") &&
+              argv_push(out, "--no-playlist") &&
+              argv_push(out, "--no-cookies") &&
+              argv_push(out, "--progress-template") &&
+              argv_push(out, "download:KDOWN_PROG\t%(progress._percent_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(info.title)s");
+
+    if (ok && home_arg && home_arg[0]) {
+        ok = argv_push(out, "-P") && argv_push(out, home_arg);
+    }
+    if (ok && temp_arg && temp_arg[0]) {
+        ok = argv_push(out, "-P") && argv_push(out, temp_arg);
+    }
+    if (ok && out_tmpl && out_tmpl[0]) {
+        ok = argv_push(out, "-o") && argv_push(out, out_tmpl);
+    }
+    if (ok) {
+        ok = argv_push(out, "-f") && argv_push(out, fmt);
+    }
+
+    if (ok && dl->quality == QUAL_AUDIO) {
+        const char *aext = kdown_audio_fmt_ext(opts->audio_fmt);
+        if (aext[0] && has_ffmpeg) {
+            ok = argv_push(out, "-x") &&
+                 argv_push(out, "--audio-format") &&
+                 argv_push(out, aext);
+        }
+    } else if (ok) {
+        const char *vext = kdown_video_fmt_ext(opts->video_fmt);
+        if (vext[0] && has_ffmpeg) {
+            ok = argv_push(out, "--merge-output-format") &&
+                 argv_push(out, vext);
+        }
+    }
+
+    if (ok && opts->sub_mode != SUB_OFF) {
+        ok = argv_push(out, "--write-subs") &&
+             argv_push(out, "--write-auto-subs") &&
+             argv_push(out, "--sub-langs") &&
+             argv_push(out, "en.*,id.*");
+        if (ok && has_ffmpeg) {
+            if (opts->sub_mode == SUB_SAVE) {
+                ok = argv_push(out, "--convert-subs") && argv_push(out, "srt");
+            } else if (opts->sub_mode == SUB_EMBED) {
+                ok = argv_push(out, "--embed-subs");
+            }
+        }
+    }
+
+    if (ok && opts->embed_metadata && has_ffmpeg) {
+        ok = argv_push(out, "--embed-metadata");
+    }
+    if (ok && opts->embed_thumbnail && has_ffmpeg) {
+        ok = argv_push(out, "--embed-thumbnail");
+    }
+    if (ok && use_proxy && proxy_url && proxy_url[0]) {
+        ok = argv_push(out, "--proxy") && argv_push(out, proxy_url);
+    }
+    if (ok) {
+        ok = argv_push(out, "--") && argv_push(out, dl->url);
+    }
+    if (!ok) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "Too many yt-dlp arguments");
+        }
+        return false;
+    }
+    out->argv[out->argc] = NULL;
+    return true;
+}
+
 bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv) {
     if (!dl) return false;
 
@@ -1145,7 +1417,6 @@ bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv
         return false;
     }
 
-    const char *fmt = ytdlp_format_for_quality(dl->quality, has_ffmpeg);
     const char *dir = dl->dest_dir[0] ? dl->dest_dir : ".";
 
     if (!config_mkdir_p(dir)) {
@@ -1189,36 +1460,21 @@ bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv
         }
     }
 
-    char *argv[32];
-    int argc = 0;
-    argv[argc++] = "yt-dlp";
-    argv[argc++] = "--newline";
-    argv[argc++] = "--progress";
-    argv[argc++] = "--no-colors";
-    argv[argc++] = "--no-playlist";
-    argv[argc++] = "--no-cookies";
-    argv[argc++] = "--progress-template";
-    argv[argc++] = "download:KDOWN_PROG\t%(progress._percent_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(info.title)s";
-    argv[argc++] = "-P";
-    argv[argc++] = home_arg;
-    argv[argc++] = "-P";
-    argv[argc++] = temp_arg;
-    if (out_tmpl[0]) {
-        argv[argc++] = "-o";
-        argv[argc++] = out_tmpl;
+    ytdlp_argv_t cmd;
+    char arg_err[KDOWN_MAX_TITLE];
+    if (!ytdlp_build_dl_argv(dl, has_ffmpeg, use_proxy, proxy_buf,
+                             home_arg, temp_arg, out_tmpl, &cmd,
+                             arg_err, sizeof(arg_err))) {
+        dl_rm_rf_temp_dir(dl->tmp_dir);
+        dl->tmp_dir[0] = '\0';
+        dl->status = DL_ERROR;
+        snprintf(dl->err_msg, sizeof(dl->err_msg), "%s",
+                 arg_err[0] ? arg_err : "Failed to prepare yt-dlp arguments");
+        return false;
     }
-    argv[argc++] = "-f";
-    argv[argc++] = (char *)fmt;
-    if (use_proxy && proxy_buf[0]) {
-        argv[argc++] = "--proxy";
-        argv[argc++] = proxy_buf;
-    }
-    argv[argc++] = "--";
-    argv[argc++] = dl->url;
-    argv[argc] = NULL;
 
     int fd = -1;
-    pid_t pid = spawn_with_pipe(argv, &fd);
+    pid_t pid = spawn_with_pipe(cmd.argv, &fd);
     if (pid < 0) {
         dl_rm_rf_temp_dir(dl->tmp_dir);
         dl->tmp_dir[0] = '\0';

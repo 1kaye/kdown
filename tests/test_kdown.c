@@ -35,11 +35,14 @@ static int g_pass = 0;
 static void test_quality_and_enum_helpers(void) {
     kdown_quality_t q = QUAL_BEST;
     assert(kdown_quality_parse("best", &q) && q == QUAL_BEST);
+    assert(kdown_quality_parse("4k", &q) && q == QUAL_2160P);
+    assert(kdown_quality_parse("2160p", &q) && q == QUAL_2160P);
+    assert(kdown_quality_parse("1440", &q) && q == QUAL_1440P);
     assert(kdown_quality_parse("1080P", &q) && q == QUAL_1080P);
     assert(kdown_quality_parse("720", &q) && q == QUAL_720P);
     assert(kdown_quality_parse("480p", &q) && q == QUAL_480P);
     assert(kdown_quality_parse("audio", &q) && q == QUAL_AUDIO);
-    assert(!kdown_quality_parse("4k", &q));
+    assert(!kdown_quality_parse("8k", &q));
     assert(!kdown_quality_parse("", &q));
     assert(!kdown_quality_parse(NULL, &q));
 
@@ -1132,8 +1135,8 @@ static void test_kbit_headless_ui_and_lint(void) {
     assert_no_lint_issues(&t.ui);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
-    assert(kbit_test_click(&t, "qual_pill_2", draw_for_kbit_test, &ctx));
-    assert(ctx.last_hit.kind == HIT_QUALITY_PILL && ctx.last_hit.index == 2);
+    assert(kbit_test_click(&t, "qual_pill_4", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_QUALITY_PILL && ctx.last_hit.index == QUAL_720P);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_picker_name", draw_for_kbit_test, &ctx));
@@ -1580,10 +1583,12 @@ static void test_quality_filtering_and_video_rename_suffix(void) {
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
     assert(kbit_test_find(&t, "qual_pill_0") != NULL); /* Best */
-    assert(kbit_test_find(&t, "qual_pill_1") == NULL); /* 1080p MUST NOT appear */
-    assert(kbit_test_find(&t, "qual_pill_2") != NULL); /* 720p */
-    assert(kbit_test_find(&t, "qual_pill_3") != NULL); /* 480p */
-    assert(kbit_test_find(&t, "qual_pill_4") != NULL); /* Audio */
+    assert(kbit_test_find(&t, "qual_pill_1") == NULL); /* 4K MUST NOT appear */
+    assert(kbit_test_find(&t, "qual_pill_2") == NULL); /* 1440p MUST NOT appear */
+    assert(kbit_test_find(&t, "qual_pill_3") == NULL); /* 1080p MUST NOT appear */
+    assert(kbit_test_find(&t, "qual_pill_4") != NULL); /* 720p */
+    assert(kbit_test_find(&t, "qual_pill_5") != NULL); /* 480p */
+    assert(kbit_test_find(&t, "qual_pill_6") != NULL); /* Audio */
 
     /* Audio-only picker hides all height-capped pills */
     kdown_state_clear_candidates(&st);
@@ -1591,11 +1596,13 @@ static void test_quality_filtering_and_video_rename_suffix(void) {
     kdown_state_add_candidate(&st, &caud);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
-    assert(kbit_test_find(&t, "qual_pill_0") != NULL);
-    assert(kbit_test_find(&t, "qual_pill_1") == NULL);
-    assert(kbit_test_find(&t, "qual_pill_2") == NULL);
-    assert(kbit_test_find(&t, "qual_pill_3") == NULL);
-    assert(kbit_test_find(&t, "qual_pill_4") != NULL);
+    assert(kbit_test_find(&t, "qual_pill_0") != NULL); /* Best */
+    assert(kbit_test_find(&t, "qual_pill_1") == NULL); /* 4K */
+    assert(kbit_test_find(&t, "qual_pill_2") == NULL); /* 1440p */
+    assert(kbit_test_find(&t, "qual_pill_3") == NULL); /* 1080p */
+    assert(kbit_test_find(&t, "qual_pill_4") == NULL); /* 720p */
+    assert(kbit_test_find(&t, "qual_pill_5") == NULL); /* 480p */
+    assert(kbit_test_find(&t, "qual_pill_6") != NULL); /* Audio */
 
     /* Unknown-height picker falls back to showing all 5 pills */
     kdown_state_clear_candidates(&st);
@@ -1613,6 +1620,332 @@ static void test_quality_filtering_and_video_rename_suffix(void) {
     kdown_state_free(&st);
 }
 
+static bool argv_contains(const ytdlp_argv_t *a, const char *needle) {
+    for (int i = 0; i < a->argc; i++) {
+        if (a->argv[i] && strcmp(a->argv[i], needle) == 0) return true;
+    }
+    return false;
+}
+
+static bool argv_has_pair(const ytdlp_argv_t *a, const char *flag, const char *val) {
+    for (int i = 0; i + 1 < a->argc; i++) {
+        if (a->argv[i] && strcmp(a->argv[i], flag) == 0 &&
+            a->argv[i + 1] && strcmp(a->argv[i + 1], val) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_picker_upgrade_formats_opts_and_snapshots(void) {
+    /* 1. Extended probe parsing (11 fields + legacy 6/8 field backwards compat) */
+    kdown_candidate_t c4k;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tBig Buck Bunny 4K\thttps://example.com/4k\tNA\t09:56\t3840x2160\tid4k\t2160\twebm\t60.0\tav01.0.12M.08\t157286400",
+        "https://example.com/page", &c4k));
+    assert(c4k.max_height == 2160);
+    assert(strcmp(c4k.ext, "webm") == 0);
+    assert(c4k.fps == 60);
+    assert(strcmp(c4k.codec, "AV1") == 0);
+    assert(c4k.filesize_bytes == 157286400ULL);
+    assert(strcmp(c4k.size_str, "150.0 MiB") == 0);
+
+    char detail[256];
+    ytdlp_format_candidate_detail(&c4k, detail, sizeof(detail));
+    assert(strstr(detail, "3840x2160") != NULL);
+    assert(strstr(detail, "60fps") != NULL);
+    assert(strstr(detail, "AV1") != NULL);
+    assert(strstr(detail, "WEBM") != NULL);
+    assert(strstr(detail, "150.0 MiB") != NULL);
+
+    kdown_candidate_t c1440;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tDemo 1440p\thttps://example.com/1440\tNA\t04:20\t2560x1440\tid1440\t1440\tmp4\t30\tavc1.640032\t41943040",
+        "https://example.com/page", &c1440));
+    assert(c1440.max_height == 1440);
+    assert(c1440.fps == 30);
+    assert(strcmp(c1440.codec, "H.264") == 0);
+    assert(strcmp(c1440.size_str, "40.0 MiB") == 0);
+
+    /* Legacy 6-field probe still parses with zeroed extended fields */
+    kdown_candidate_t cleg;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tLegacy\thttps://example.com/leg\tNA\t02:00\t1280x720\tidleg",
+        "https://example.com/page", &cleg));
+    assert(cleg.max_height == 720);
+    assert(cleg.fps == 0 && cleg.codec[0] == '\0' && cleg.size_str[0] == '\0');
+    ytdlp_format_candidate_detail(&cleg, detail, sizeof(detail));
+    assert(strcmp(detail, "1280x720") == 0);
+
+    /* 2. Dynamic 4K / 1440p availability filtering */
+    assert(ytdlp_quality_available(QUAL_2160P, 2160, false));
+    assert(ytdlp_quality_available(QUAL_1440P, 2160, false));
+    assert(!ytdlp_quality_available(QUAL_2160P, 1440, false));
+    assert(ytdlp_quality_available(QUAL_1440P, 1440, false));
+    assert(!ytdlp_quality_available(QUAL_1440P, 1080, false));
+    assert(!ytdlp_quality_available(QUAL_2160P, 720, false));
+    assert(ytdlp_clamp_quality(QUAL_2160P, 1440, false) == QUAL_BEST);
+
+    /* 3. Rename suffix + argv generation for audio formats & video containers */
+    kdown_dl_opts_t opts;
+    kdown_dl_opts_default(&opts);
+    char suf[KDOWN_MAX_EXT + 2];
+
+    static const struct {
+        kdown_audio_fmt_t fmt;
+        const char *ext;
+        const char *dot_ext;
+    } afmts[] = {
+        { AUD_FMT_MP3,  "mp3",  ".mp3" },
+        { AUD_FMT_M4A,  "m4a",  ".m4a" },
+        { AUD_FMT_OPUS, "opus", ".opus" },
+        { AUD_FMT_FLAC, "flac", ".flac" },
+    };
+    for (size_t i = 0; i < sizeof(afmts) / sizeof(afmts[0]); i++) {
+        kdown_dl_opts_default(&opts);
+        opts.audio_fmt = afmts[i].fmt;
+        ytdlp_candidate_rename_suffix_ex(&c4k, QUAL_AUDIO, &opts, suf, sizeof(suf));
+        assert(strcmp(suf, afmts[i].dot_ext) == 0);
+
+        kdown_dl_t dl = {0};
+        dl.quality = QUAL_AUDIO;
+        dl.opts = opts;
+        snprintf(dl.url, sizeof(dl.url), "https://example.com/4k");
+        ytdlp_argv_t cmd;
+        char err[128];
+        assert(ytdlp_build_dl_argv(&dl, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                                   &cmd, err, sizeof(err)));
+        assert(argv_contains(&cmd, "-x"));
+        assert(argv_has_pair(&cmd, "--audio-format", afmts[i].ext));
+        assert(!argv_contains(&cmd, "--merge-output-format"));
+
+        /* Without ffmpeg, explicit audio transcode fails closed with clear message */
+        assert(!ytdlp_build_dl_argv(&dl, false, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                                    &cmd, err, sizeof(err)));
+        assert(strstr(err, "ffmpeg") != NULL);
+    }
+
+    /* Audio Orig omits -x and --audio-format */
+    kdown_dl_opts_default(&opts);
+    kdown_dl_t dl_orig = {0};
+    dl_orig.quality = QUAL_AUDIO;
+    dl_orig.opts = opts;
+    snprintf(dl_orig.url, sizeof(dl_orig.url), "https://example.com/4k");
+    ytdlp_argv_t cmd;
+    char err[128];
+    assert(ytdlp_build_dl_argv(&dl_orig, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(!argv_contains(&cmd, "-x"));
+    assert(!argv_contains(&cmd, "--audio-format"));
+    assert(ytdlp_build_dl_argv(&dl_orig, false, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+
+    /* Video container selection */
+    static const struct {
+        kdown_video_fmt_t fmt;
+        const char *ext;
+        const char *dot_ext;
+    } vfmts[] = {
+        { VID_FMT_MP4,  "mp4",  ".mp4" },
+        { VID_FMT_MKV,  "mkv",  ".mkv" },
+        { VID_FMT_WEBM, "webm", ".webm" },
+    };
+    for (size_t i = 0; i < sizeof(vfmts) / sizeof(vfmts[0]); i++) {
+        kdown_dl_opts_default(&opts);
+        opts.video_fmt = vfmts[i].fmt;
+        ytdlp_candidate_rename_suffix_ex(&c4k, QUAL_1080P, &opts, suf, sizeof(suf));
+        assert(strcmp(suf, vfmts[i].dot_ext) == 0);
+
+        kdown_dl_t dl = {0};
+        dl.quality = QUAL_1080P;
+        dl.opts = opts;
+        snprintf(dl.url, sizeof(dl.url), "https://example.com/4k");
+        assert(ytdlp_build_dl_argv(&dl, true, true, "socks5h://127.0.0.1:9050",
+                                   "home:/tmp", "temp:/tmp/t", "out.%(ext)s",
+                                   &cmd, err, sizeof(err)));
+        assert(argv_has_pair(&cmd, "--merge-output-format", vfmts[i].ext));
+        assert(argv_has_pair(&cmd, "--proxy", "socks5h://127.0.0.1:9050"));
+        assert(argv_has_pair(&cmd, "-o", "out.%(ext)s"));
+
+        /* Without ffmpeg, omit --merge-output-format gracefully */
+        assert(ytdlp_build_dl_argv(&dl, false, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                                   &cmd, err, sizeof(err)));
+        assert(!argv_contains(&cmd, "--merge-output-format"));
+    }
+
+    /* Subtitles, Metadata, Thumbnail argv generation */
+    kdown_dl_opts_default(&opts);
+    opts.video_fmt = VID_FMT_MP4;
+    opts.sub_mode = SUB_SAVE;
+    opts.embed_metadata = true;
+    opts.embed_thumbnail = true;
+    assert(kdown_dl_opts_active_count(&opts) == 3);
+    char sum[128];
+    kdown_dl_opts_summary(QUAL_1080P, &opts, sum, sizeof(sum));
+    assert(strstr(sum, "1080p") != NULL && strstr(sum, "MP4") != NULL &&
+           strstr(sum, "Sub:Save") != NULL && strstr(sum, "Meta") != NULL &&
+           strstr(sum, "Thumb") != NULL);
+
+    kdown_dl_t dl_sub = {0};
+    dl_sub.quality = QUAL_1080P;
+    dl_sub.opts = opts;
+    snprintf(dl_sub.url, sizeof(dl_sub.url), "https://example.com/4k");
+    assert(ytdlp_build_dl_argv(&dl_sub, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(argv_contains(&cmd, "--write-subs"));
+    assert(argv_contains(&cmd, "--write-auto-subs"));
+    assert(argv_has_pair(&cmd, "--sub-langs", "en.*,id.*"));
+    assert(argv_has_pair(&cmd, "--convert-subs", "srt"));
+    assert(!argv_contains(&cmd, "--embed-subs"));
+    assert(argv_contains(&cmd, "--embed-metadata"));
+    assert(argv_contains(&cmd, "--embed-thumbnail"));
+
+    /* Without ffmpeg, Save keeps --write-subs but skips convert/metadata/thumbnail */
+    assert(ytdlp_build_dl_argv(&dl_sub, false, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(argv_contains(&cmd, "--write-subs"));
+    assert(!argv_contains(&cmd, "--convert-subs"));
+    assert(!argv_contains(&cmd, "--embed-metadata"));
+    assert(!argv_contains(&cmd, "--embed-thumbnail"));
+
+    /* Embed subtitles */
+    dl_sub.opts.sub_mode = SUB_EMBED;
+    assert(ytdlp_build_dl_argv(&dl_sub, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(argv_contains(&cmd, "--embed-subs"));
+    assert(!argv_contains(&cmd, "--convert-subs"));
+
+    /* 4. Headless UI lint across narrow (760x520), default (780x500), wide (960x640), 2x HiDPI */
+    kdown_state_t st;
+    kdown_state_init(&st);
+    kdown_state_set_download_dir(&st, "/home/user/Downloads");
+    st.privacy_proxy_ok = true;
+    st.has_ffmpeg = true;
+    st.has_ffmpeg_checked = true;
+    st.mode = MODE_PICKER;
+    st.picker_kind = DL_KIND_MEDIA;
+    st.quality = QUAL_1080P;
+    st.dl_opts.video_fmt = VID_FMT_MP4;
+    st.dl_opts.sub_mode = SUB_EMBED;
+    st.dl_opts.embed_metadata = true;
+    st.dl_opts.embed_thumbnail = true;
+    st.picker_opts_open = true;
+
+    c4k.selected = true;
+    c1440.selected = false;
+    snprintf(c4k.dest_dir, sizeof(c4k.dest_dir), "/home/user/Videos");
+    snprintf(c1440.dest_dir, sizeof(c1440.dest_dir), "/home/user/Videos");
+    kdown_state_add_candidate(&st, &c4k);
+    kdown_state_add_candidate(&st, &c1440);
+
+    kbit_test_ctx_t ctx = { .st = &st, .last_hit = { .kind = HIT_NONE, .index = -1 } };
+    static const struct { int w, h, sc; } sizes[] = {
+        { 760, 520, 1 },
+        { 780, 500, 1 },
+        { 960, 640, 1 },
+        { 1560, 1000, 2 },
+    };
+
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        kbit_test_t t;
+        assert(kbit_test_init(&t, sizes[s].w, sizes[s].h, sizes[s].sc));
+
+        /* Video mode, options open & closed */
+        st.quality = QUAL_1080P;
+        st.picker_opts_open = true;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        assert(kbit_test_find(&t, "vfmt_pill_1") != NULL);
+        assert(kbit_test_find(&t, "sub_pill_2") != NULL);
+        assert(kbit_test_find(&t, "btn_meta_toggle") != NULL);
+        assert(kbit_test_find(&t, "btn_thumb_toggle") != NULL);
+        assert(kbit_test_find(&t, "btn_select_all") != NULL);
+
+        st.picker_opts_open = false;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+
+        /* Audio mode, options open & closed */
+        st.quality = QUAL_AUDIO;
+        st.dl_opts.audio_fmt = AUD_FMT_MP3;
+        st.picker_opts_open = true;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        assert(kbit_test_find(&t, "afmt_pill_1") != NULL);
+        assert(kbit_test_find(&t, "vfmt_pill_0") == NULL);
+
+        st.picker_opts_open = false;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+
+        kbit_test_free(&t);
+    }
+
+    /* Interactive click checks on new controls */
+    kbit_test_t t;
+    assert(kbit_test_init(&t, 960, 640, 1));
+    st.quality = QUAL_1080P;
+    st.picker_opts_open = true;
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "vfmt_pill_2", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_VIDEO_FMT_PILL && ctx.last_hit.index == VID_FMT_MKV);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_opts_toggle", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_OPTIONS_TOGGLE);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "sub_pill_1", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_SUB_MODE_PILL && ctx.last_hit.index == SUB_SAVE);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_meta_toggle", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_META_TOGGLE);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_thumb_toggle", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_THUMB_TOGGLE);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_select_all", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_SELECT_ALL_BTN);
+
+    /* Optional PNG screenshot generation for visual inspection */
+    const char *snap_dir = getenv("KDOWN_SNAP_DIR");
+    if (snap_dir && snap_dir[0]) {
+        char path_vid[KDOWN_MAX_PATH];
+        char path_aud[KDOWN_MAX_PATH];
+        snprintf(path_vid, sizeof(path_vid), "%s/picker-video-options.png", snap_dir);
+        snprintf(path_aud, sizeof(path_aud), "%s/picker-audio-options.png", snap_dir);
+
+        st.quality = QUAL_1080P;
+        st.dl_opts.video_fmt = VID_FMT_MP4;
+        st.dl_opts.sub_mode = SUB_EMBED;
+        st.dl_opts.embed_metadata = true;
+        st.dl_opts.embed_thumbnail = true;
+        st.picker_opts_open = true;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        assert(kbit_png_write(path_vid, t.px, t.w, t.h, t.w));
+
+        st.quality = QUAL_AUDIO;
+        st.dl_opts.audio_fmt = AUD_FMT_MP3;
+        st.dl_opts.sub_mode = SUB_OFF;
+        st.dl_opts.embed_metadata = true;
+        st.dl_opts.embed_thumbnail = true;
+        st.picker_opts_open = true;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        assert(kbit_png_write(path_aud, t.px, t.w, t.h, t.w));
+    }
+
+    kbit_test_free(&t);
+    kdown_state_free(&st);
+}
+
 int main(void) {
     printf("Running kdown unit tests:\n");
     RUN_TEST(test_quality_and_enum_helpers);
@@ -1623,6 +1956,7 @@ int main(void) {
     RUN_TEST(test_privacy_fail_closed);
     RUN_TEST(test_ytdlp_parsers);
     RUN_TEST(test_quality_filtering_and_video_rename_suffix);
+    RUN_TEST(test_picker_upgrade_formats_opts_and_snapshots);
     RUN_TEST(test_state_management);
     RUN_TEST(test_native_messaging_and_ipc);
     RUN_TEST(test_ipc_socket_split_writes);

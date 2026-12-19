@@ -12,7 +12,7 @@ No OpenGL/EGL, no GTK/Qt, no Cairo/Pango, no Electron, no `libcurl`/`libssl`/`li
 
 - **Hybrid file + media downloader**:
   - Direct file downloads via non-blocking `curl` subprocesses (`.pdf`, `.iso`, `.zip`, `.tar.gz`, `.docx`, `.epub`, `.png`, `.AppImage`, `.deb`, `.7z`, `.rar`, `.mp3`, `.flac`, etc., or any link sent with `kind: "file"` / `--file`).
-  - Video & audio downloads via non-blocking `yt-dlp` subprocesses with picker and `[Best] [1080p] [720p] [480p] [Audio]` quality presets.
+  - Video & audio downloads via non-blocking `yt-dlp` subprocesses with picker, dynamic `[Best] [4K] [1440p] [1080p] [720p] [480p] [Audio]` quality presets, container/audio format pills (`Auto`/`MP4`/`MKV`/`WebM` and `Orig`/`MP3`/`M4A`/`Opus`/`FLAC`), collapsible options bar (`Subs`: `Off`/`Save`/`Embed` for `en.*,id.*`, `Meta`, `Thumb`), and rich probe metadata (`fps`, codec, container, size).
   - Safe fallback: if a `yt-dlp` probe finds no media on a direct downloadable file URL, `kdown` offers it as a direct file download (plain HTML webpages are never downloaded as `.html`).
 - **Smart category + custom extension folder routing**:
   - Built-in category folders (`Documents`, `Video`, `Audio`, `Images`, `Archives`, `Programs`, and fallback `Default`), all editable from the in-app **Rules & Privacy** view (`s`) or `~/.config/kdown/config.toml`.
@@ -97,8 +97,11 @@ Alternatively, load `extension/manifest.json` manually in Firefox via `about:deb
 | **Downloads** | `Shift+C` | Clear finished / cancelled / failed downloads |
 | **Picker / Confirm** | `n` / `r` / `F2` | Rename file or video before downloading (keeps extension locked) |
 | **Picker / Confirm** | `d` / `Shift+D` | Override destination folder for this download |
-| **Picker (Video)** | `j` / `k` / `Space` / `a` | Navigate & toggle video selection |
-| **Picker (Video)** | `1`–`5` / `←` `→` / `Tab` | Choose quality (`Best`, `1080p`, `720p`, `480p`, `Audio`) |
+| **Picker (Video)** | `j` / `k` / `Space` / `a` | Navigate & toggle video selection (`All` / `None`) |
+| **Picker (Video)** | `1`–`7` / `←` `→` / `Tab` | Choose available quality (`Best`, `4K`, `1440p`, `1080p`, `720p`, `480p`, `Audio`) |
+| **Picker (Video)** | `f` | Cycle container (`Auto`, `MP4`, `MKV`, `WebM`) or audio format (`Orig`, `MP3`, `M4A`, `Opus`, `FLAC`) |
+| **Picker (Video)** | `o` | Toggle collapsible options bar (subtitles, metadata, thumbnail) |
+| **Picker (Video)** | `c` / `m` / `t` | Cycle subtitles (`Off`/`Save`/`Embed`, `en.*,id.*`) / toggle metadata / toggle thumbnail |
 | **Picker / Confirm** | `Enter` / `Esc` | Start download(s) / Cancel |
 | **Rules & Privacy** | `j` / `k` / `↑` / `↓` | Navigate privacy options, category folders, and extension rules |
 | **Rules & Privacy** | `Enter` / `Space` | Toggle/cycle privacy option or pick folder |

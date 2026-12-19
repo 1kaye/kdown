@@ -13,6 +13,8 @@
 const char *kdown_quality_label(kdown_quality_t q) {
     switch (q) {
         case QUAL_BEST:  return "Best";
+        case QUAL_2160P: return "4K";
+        case QUAL_1440P: return "1440p";
         case QUAL_1080P: return "1080p";
         case QUAL_720P:  return "720p";
         case QUAL_480P:  return "480p";
@@ -24,6 +26,8 @@ const char *kdown_quality_label(kdown_quality_t q) {
 const char *kdown_quality_key(kdown_quality_t q) {
     switch (q) {
         case QUAL_BEST:  return "best";
+        case QUAL_2160P: return "2160p";
+        case QUAL_1440P: return "1440p";
         case QUAL_1080P: return "1080p";
         case QUAL_720P:  return "720p";
         case QUAL_480P:  return "480p";
@@ -35,11 +39,122 @@ const char *kdown_quality_key(kdown_quality_t q) {
 bool kdown_quality_parse(const char *s, kdown_quality_t *out) {
     if (!s || !*s || !out) return false;
     if (strcasecmp(s, "best") == 0)  { *out = QUAL_BEST;  return true; }
+    if (strcasecmp(s, "2160p") == 0 || strcmp(s, "2160") == 0 || strcasecmp(s, "4k") == 0) {
+        *out = QUAL_2160P;
+        return true;
+    }
+    if (strcasecmp(s, "1440p") == 0 || strcmp(s, "1440") == 0) { *out = QUAL_1440P; return true; }
     if (strcasecmp(s, "1080p") == 0 || strcmp(s, "1080") == 0) { *out = QUAL_1080P; return true; }
     if (strcasecmp(s, "720p") == 0  || strcmp(s, "720") == 0)  { *out = QUAL_720P;  return true; }
     if (strcasecmp(s, "480p") == 0  || strcmp(s, "480") == 0)  { *out = QUAL_480P;  return true; }
     if (strcasecmp(s, "audio") == 0 || strcasecmp(s, "mp3") == 0) { *out = QUAL_AUDIO; return true; }
     return false;
+}
+
+const char *kdown_video_fmt_label(kdown_video_fmt_t f) {
+    switch (f) {
+        case VID_FMT_AUTO: return "Auto";
+        case VID_FMT_MP4:  return "MP4";
+        case VID_FMT_MKV:  return "MKV";
+        case VID_FMT_WEBM: return "WebM";
+        default:           return "Auto";
+    }
+}
+
+const char *kdown_video_fmt_ext(kdown_video_fmt_t f) {
+    switch (f) {
+        case VID_FMT_MP4:  return "mp4";
+        case VID_FMT_MKV:  return "mkv";
+        case VID_FMT_WEBM: return "webm";
+        case VID_FMT_AUTO:
+        default:           return "";
+    }
+}
+
+const char *kdown_audio_fmt_label(kdown_audio_fmt_t f) {
+    switch (f) {
+        case AUD_FMT_ORIG: return "Orig";
+        case AUD_FMT_MP3:  return "MP3";
+        case AUD_FMT_M4A:  return "M4A";
+        case AUD_FMT_OPUS: return "Opus";
+        case AUD_FMT_FLAC: return "FLAC";
+        default:           return "Orig";
+    }
+}
+
+const char *kdown_audio_fmt_ext(kdown_audio_fmt_t f) {
+    switch (f) {
+        case AUD_FMT_MP3:  return "mp3";
+        case AUD_FMT_M4A:  return "m4a";
+        case AUD_FMT_OPUS: return "opus";
+        case AUD_FMT_FLAC: return "flac";
+        case AUD_FMT_ORIG:
+        default:           return "";
+    }
+}
+
+const char *kdown_sub_mode_label(kdown_sub_mode_t m) {
+    switch (m) {
+        case SUB_OFF:   return "Off";
+        case SUB_SAVE:  return "Save";
+        case SUB_EMBED: return "Embed";
+        default:        return "Off";
+    }
+}
+
+void kdown_dl_opts_default(kdown_dl_opts_t *opts) {
+    if (!opts) return;
+    memset(opts, 0, sizeof(*opts));
+    opts->video_fmt = VID_FMT_AUTO;
+    opts->audio_fmt = AUD_FMT_ORIG;
+    opts->sub_mode = SUB_OFF;
+    opts->embed_metadata = false;
+    opts->embed_thumbnail = false;
+}
+
+int kdown_dl_opts_active_count(const kdown_dl_opts_t *opts) {
+    if (!opts) return 0;
+    int n = 0;
+    if (opts->sub_mode != SUB_OFF) n++;
+    if (opts->embed_metadata) n++;
+    if (opts->embed_thumbnail) n++;
+    return n;
+}
+
+static void append_part(char *out, size_t cap, size_t *pos, const char *part) {
+    if (!out || !pos || !part || !part[0] || *pos + 1 >= cap) return;
+    int n = snprintf(out + *pos, cap - *pos, "%s%s", *pos > 0 ? " \xC2\xB7 " : "", part);
+    if (n > 0) {
+        size_t adv = (size_t)n;
+        if (*pos + adv >= cap) *pos = cap - 1;
+        else *pos += adv;
+    }
+}
+
+void kdown_dl_opts_summary(kdown_quality_t q, const kdown_dl_opts_t *opts,
+                           char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    size_t pos = 0;
+    append_part(out, cap, &pos, kdown_quality_label(q));
+    if (opts) {
+        if (q == QUAL_AUDIO) {
+            if (opts->audio_fmt != AUD_FMT_ORIG) {
+                append_part(out, cap, &pos, kdown_audio_fmt_label(opts->audio_fmt));
+            }
+        } else {
+            if (opts->video_fmt != VID_FMT_AUTO) {
+                append_part(out, cap, &pos, kdown_video_fmt_label(opts->video_fmt));
+            }
+        }
+        if (opts->sub_mode == SUB_SAVE) {
+            append_part(out, cap, &pos, "Sub:Save");
+        } else if (opts->sub_mode == SUB_EMBED) {
+            append_part(out, cap, &pos, "Sub:Embed");
+        }
+        if (opts->embed_metadata) append_part(out, cap, &pos, "Meta");
+        if (opts->embed_thumbnail) append_part(out, cap, &pos, "Thumb");
+    }
 }
 
 const char *kdown_dl_status_label(kdown_dl_status_t st) {

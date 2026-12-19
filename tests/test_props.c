@@ -218,16 +218,27 @@ static void prop_fuzz_ytdlp(void) {
             assert(ytdlp_is_valid_url(cand.url));
             assert(cand.title[0] != '\0');
             assert(cand.max_height >= 0 && cand.max_height <= 16384);
+            assert(cand.fps >= 0 && cand.fps <= 1000);
             assert(strcmp(cand.ext, "ext") != 0);
+            kdown_dl_opts_t opts;
+            kdown_dl_opts_default(&opts);
+            opts.video_fmt = (kdown_video_fmt_t)rng_u32(VID_FMT_COUNT);
+            opts.audio_fmt = (kdown_audio_fmt_t)rng_u32(AUD_FMT_COUNT);
+            opts.sub_mode = (kdown_sub_mode_t)rng_u32(SUB_COUNT);
+            opts.embed_metadata = (rng_u32(2) == 1);
+            opts.embed_thumbnail = (rng_u32(2) == 1);
             char suf[KDOWN_MAX_EXT + 2];
-            ytdlp_candidate_rename_suffix(&cand, (kdown_quality_t)rng_u32(QUAL_COUNT),
-                                          suf, sizeof(suf));
+            ytdlp_candidate_rename_suffix_ex(&cand, (kdown_quality_t)rng_u32(QUAL_COUNT),
+                                             &opts, suf, sizeof(suf));
             if (suf[0] != '\0') {
                 assert(suf[0] == '.');
                 assert(strcmp(suf, ".ext") != 0);
                 assert(strchr(suf, '%') == NULL);
                 assert(strchr(suf, '/') == NULL);
             }
+            char detail[256];
+            ytdlp_format_candidate_detail(&cand, detail, sizeof(detail));
+            assert(memchr(detail, '\0', sizeof(detail)) != NULL);
         }
 
         memset(&dl, 0, sizeof(dl));
@@ -436,6 +447,15 @@ static void prop_fuzz_ui(void) {
         int scale = 1 + (int)rng_u32(3);
         st.mode = (kdown_mode_t)rng_u32(4);
         st.picker_kind = (kdown_dl_kind_t)rng_u32(2);
+        st.quality = (kdown_quality_t)rng_u32(QUAL_COUNT);
+        st.dl_opts.video_fmt = (kdown_video_fmt_t)rng_u32(VID_FMT_COUNT);
+        st.dl_opts.audio_fmt = (kdown_audio_fmt_t)rng_u32(AUD_FMT_COUNT);
+        st.dl_opts.sub_mode = (kdown_sub_mode_t)rng_u32(SUB_COUNT);
+        st.dl_opts.embed_metadata = (rng_u32(2) == 1);
+        st.dl_opts.embed_thumbnail = (rng_u32(2) == 1);
+        st.picker_opts_open = (rng_u32(2) == 1);
+        st.has_ffmpeg = (rng_u32(2) == 1);
+        st.has_ffmpeg_checked = true;
         st.settings.privacy.mode = (kdown_privacy_mode_t)rng_u32(PRIV_COUNT);
         st.privacy_proxy_ok = (rng_u32(2) == 1);
         st.settings_sel = rng_u32((uint32_t)kdown_settings_row_count(&st));
@@ -455,6 +475,15 @@ static void prop_fuzz_ui(void) {
             kdown_hit_t hit = ui_hit_test(w, h, scale, &st, x, y);
             if (hit.kind == HIT_QUALITY_PILL) {
                 assert(hit.index >= 0 && hit.index < QUAL_COUNT);
+            }
+            if (hit.kind == HIT_VIDEO_FMT_PILL) {
+                assert(hit.index >= 0 && hit.index < VID_FMT_COUNT);
+            }
+            if (hit.kind == HIT_AUDIO_FMT_PILL) {
+                assert(hit.index >= 0 && hit.index < AUD_FMT_COUNT);
+            }
+            if (hit.kind == HIT_SUB_MODE_PILL) {
+                assert(hit.index >= 0 && hit.index < SUB_COUNT);
             }
             if (hit.kind == HIT_CAND_ROW) {
                 assert(hit.index >= 0 && (size_t)hit.index < st.cand_count);
