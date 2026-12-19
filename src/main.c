@@ -152,17 +152,47 @@ static void save_current_config(kdown_app_t *app) {
     }
 }
 
-static void clamp_scroll(size_t count, size_t sel, size_t *scroll, int vis_rows) {
+static void clamp_scroll_px(size_t count, size_t sel, size_t *scroll,
+                            int *scroll_px, int row_h_px, int vis_rows) {
     if (vis_rows < 1) vis_rows = 1;
     size_t vr = (size_t)vis_rows;
     if (count == 0) {
         *scroll = 0;
+        if (scroll_px) *scroll_px = 0;
         return;
     }
     if (sel < *scroll) *scroll = sel;
     if (sel >= *scroll + vr) *scroll = sel - vr + 1;
     if (count > vr && *scroll > count - vr) *scroll = count - vr;
     if (count <= vr) *scroll = 0;
+    if (scroll_px) {
+        *scroll_px = (row_h_px > 0) ? (int)(*scroll * (size_t)row_h_px) : 0;
+    }
+}
+
+static void clamp_scroll(size_t count, size_t sel, size_t *scroll, int vis_rows) {
+    clamp_scroll_px(count, sel, scroll, NULL, 0, vis_rows);
+}
+
+static int settings_scroll_px_for_row(size_t row, int scale) {
+    int sc = scale > 0 ? scale : 1;
+    int hdr_h = 24 * sc;
+    int row_h = 30 * sc;
+    int y = 0;
+    int prev_sec = -1;
+    for (size_t i = 0; i <= row; i++) {
+        int sec = (i < (size_t)SET_ROW_CAT_BASE) ? 0 :
+                  (i < (size_t)SET_ROW_EXT_BASE ? 1 : 2);
+        if (sec != prev_sec) {
+            if (i == row) return y;
+            y += hdr_h;
+            prev_sec = sec;
+        } else if (i == row) {
+            return y;
+        }
+        y += row_h;
+    }
+    return y;
 }
 
 static void update_title(kdown_app_t *app) {
@@ -337,8 +367,7 @@ static void begin_edit(kdown_app_t *app, kdown_edit_target_t target, int index,
     snprintf(st->edit_buf, sizeof(st->edit_buf), "%.*s",
              (int)(sizeof(st->edit_buf) - 1), initial ? initial : "");
     st->edit_suffix[0] = '\0';
-    st->edit_cursor = strlen(st->edit_buf);
-    st->edit_anchor = st->edit_cursor;
+    kbit_ui_clear_focus(&app->ui);
     mark_dirty(app);
 }
 
@@ -346,8 +375,8 @@ static void begin_filename_edit(kdown_app_t *app) {
     kdown_state_t *st = &app->st;
     if (st->mode != MODE_PICKER || st->cand_count == 0) return;
     if (st->edit_target == EDIT_PICKER_NAME) {
-        st->edit_anchor = 0;
-        st->edit_cursor = strlen(st->edit_buf);
+        kbit_ui_set_focus(&app->ui, "edit_picker_name");
+        app->ui.text_focus_select_all = true;
         mark_dirty(app);
         return;
     }
@@ -366,9 +395,6 @@ static void begin_filename_edit(kdown_app_t *app) {
     }
     begin_edit(app, EDIT_PICKER_NAME, (int)idx, "Filename:", stem);
     snprintf(st->edit_suffix, sizeof(st->edit_suffix), "%s", ext);
-    /* Auto-select stem so typing immediately replaces the name */
-    st->edit_anchor = 0;
-    st->edit_cursor = strlen(st->edit_buf);
     mark_dirty(app);
 }
 
@@ -379,9 +405,8 @@ static void cancel_edit(kdown_app_t *app) {
     st->edit_prompt[0] = '\0';
     st->edit_buf[0] = '\0';
     st->edit_suffix[0] = '\0';
-    st->edit_cursor = 0;
-    st->edit_anchor = 0;
     st->new_ext_pending[0] = '\0';
+    kbit_ui_clear_focus(&app->ui);
     mark_dirty(app);
 }
 
@@ -486,8 +511,7 @@ static void commit_edit(kdown_app_t *app) {
     st->edit_prompt[0] = '\0';
     st->edit_buf[0] = '\0';
     st->edit_suffix[0] = '\0';
-    st->edit_cursor = 0;
-    st->edit_anchor = 0;
+    kbit_ui_clear_focus(&app->ui);
 
     switch (target) {
         case EDIT_PICKER_NAME: {
@@ -806,6 +830,13 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
                 delete_settings_ext_rule(app, (size_t)hit.index);
             }
             break;
+        case HIT_EDIT_SUBMIT:
+            if (st->edit_target != EDIT_NONE) commit_edit(app);
+            break;
+        case HIT_EDIT_CANCEL:
+            if (st->edit_target != EDIT_NONE) cancel_edit(app);
+            break;
+        case HIT_EDIT_ACTIVE:
         case HIT_NONE:
             break;
     }
@@ -817,13 +848,8 @@ static void draw_kdown_ui(kbit_ui_t *ui, void *user) {
     app->ph = ui->canvas.h;
     app->ui_scale = ui->canvas.scale > 0 ? ui->canvas.scale : 1;
 
-    if (app->wl && kbit_wl_uses_csd(app->wl)) {
-        kbit_csd_action_t act = kbit_csd_titlebar(ui, app->win_title,
-                                                  kbit_wl_is_maximized(app->wl));
-        if (act == KBIT_CSD_MOVE) kbit_wl_start_move(app->wl);
-        else if (act == KBIT_CSD_MAXIMIZE) kbit_wl_toggle_maximize(app->wl);
-        else if (act == KBIT_CSD_MINIMIZE) kbit_wl_minimize(app->wl);
-        else if (act == KBIT_CSD_CLOSE) kbit_loop_quit(&app->loop);
+    if (app->wl) {
+        kbit_ui_handle_csd(ui, app->wl, &app->loop, app->win_title);
     }
 
     kdown_hit_t hit = { .kind = HIT_NONE, .index = -1 };
@@ -839,230 +865,14 @@ static void draw_kdown_ui(kbit_ui_t *ui, void *user) {
 
 /* ---- Wayland Input Callbacks ---- */
 
-static size_t utf8_prev_pos(const char *s, size_t pos) {
-    if (pos == 0) return 0;
-    pos--;
-    while (pos > 0 && ((unsigned char)s[pos] & 0xC0u) == 0x80u) pos--;
-    return pos;
-}
-
-static size_t utf8_next_pos(const char *s, size_t len, size_t pos) {
-    if (pos >= len) return len;
-    pos++;
-    while (pos < len && ((unsigned char)s[pos] & 0xC0u) == 0x80u) pos++;
-    return pos;
-}
-
-static bool edit_delete_selection(kdown_state_t *st) {
-    size_t len = strlen(st->edit_buf);
-    if (st->edit_cursor > len) st->edit_cursor = len;
-    if (st->edit_anchor > len) st->edit_anchor = len;
-    if (st->edit_anchor == st->edit_cursor) return false;
-    size_t lo = st->edit_anchor < st->edit_cursor ? st->edit_anchor : st->edit_cursor;
-    size_t hi = st->edit_anchor > st->edit_cursor ? st->edit_anchor : st->edit_cursor;
-    memmove(st->edit_buf + lo, st->edit_buf + hi, len - hi + 1);
-    st->edit_cursor = lo;
-    st->edit_anchor = lo;
-    return true;
-}
-
-static void on_edit_key(kdown_app_t *app, uint32_t sym, uint32_t mods, const char *utf8) {
-    kdown_state_t *st = &app->st;
-    size_t len = strlen(st->edit_buf);
-    if (st->edit_cursor > len) st->edit_cursor = len;
-    if (st->edit_anchor > len) st->edit_anchor = len;
-    bool ctrl = (mods & KBIT_MOD_CTRL) != 0;
-    bool shift = (mods & KBIT_MOD_SHIFT) != 0;
-
-    if (sym == XKB_KEY_Escape) {
-        cancel_edit(app);
-        return;
-    }
-    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
-        commit_edit(app);
-        return;
-    }
-    if (ctrl && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
-        st->edit_anchor = 0;
-        st->edit_cursor = len;
-        mark_dirty(app);
-        return;
-    }
-    if (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X)) {
-        size_t lo = (st->edit_anchor != st->edit_cursor)
-                    ? (st->edit_anchor < st->edit_cursor ? st->edit_anchor : st->edit_cursor)
-                    : 0;
-        size_t hi = (st->edit_anchor != st->edit_cursor)
-                    ? (st->edit_anchor > st->edit_cursor ? st->edit_anchor : st->edit_cursor)
-                    : len;
-        if (hi > lo && app->wl) {
-            char clip[KDOWN_MAX_PATH];
-            size_t clen = hi - lo;
-            if (clen >= sizeof(clip)) clen = sizeof(clip) - 1;
-            memcpy(clip, st->edit_buf + lo, clen);
-            clip[clen] = '\0';
-            kbit_wl_clipboard_write(app->wl, clip);
-        }
-        if (sym == XKB_KEY_x || sym == XKB_KEY_X) {
-            if (!edit_delete_selection(st)) {
-                st->edit_buf[0] = '\0';
-                st->edit_cursor = 0;
-                st->edit_anchor = 0;
-            }
-            mark_dirty(app);
-        }
-        return;
-    }
-    if (ctrl && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
-        char clip[KDOWN_MAX_PATH];
-        size_t clen = 0;
-        if (app->wl && kbit_wl_clipboard_read(app->wl, clip, sizeof(clip), &clen) && clen > 0) {
-            char clean[KDOWN_MAX_PATH];
-            size_t w = 0;
-            for (size_t i = 0; i < clen && w + 1 < sizeof(clean); i++) {
-                unsigned char ch = (unsigned char)clip[i];
-                if (ch == '\r' || ch == '\n') break;
-                if (ch >= 0x20 && ch != 0x7f) clean[w++] = (char)ch;
-            }
-            clean[w] = '\0';
-            if (w > 0) {
-                edit_delete_selection(st);
-                len = strlen(st->edit_buf);
-                if (len + w >= sizeof(st->edit_buf)) {
-                    w = sizeof(st->edit_buf) - 1 - len;
-                }
-                if (w > 0) {
-                    memmove(st->edit_buf + st->edit_cursor + w,
-                            st->edit_buf + st->edit_cursor,
-                            len - st->edit_cursor + 1);
-                    memcpy(st->edit_buf + st->edit_cursor, clean, w);
-                    st->edit_cursor += w;
-                    st->edit_anchor = st->edit_cursor;
-                    mark_dirty(app);
-                }
-            }
-        }
-        return;
-    }
-    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
-        st->edit_buf[0] = '\0';
-        st->edit_cursor = 0;
-        st->edit_anchor = 0;
-        mark_dirty(app);
-        return;
-    }
-    if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_W)) {
-        if (edit_delete_selection(st)) {
-            mark_dirty(app);
-            return;
-        }
-        size_t p = st->edit_cursor;
-        while (p > 0 && isspace((unsigned char)st->edit_buf[p - 1])) p--;
-        while (p > 0 && !isspace((unsigned char)st->edit_buf[p - 1])) p--;
-        if (p < st->edit_cursor) {
-            memmove(st->edit_buf + p, st->edit_buf + st->edit_cursor,
-                    len - st->edit_cursor + 1);
-            st->edit_cursor = p;
-            st->edit_anchor = p;
-            mark_dirty(app);
-        }
-        return;
-    }
-    if (sym == XKB_KEY_BackSpace) {
-        if (edit_delete_selection(st)) {
-            mark_dirty(app);
-        } else if (st->edit_cursor > 0) {
-            size_t prev = utf8_prev_pos(st->edit_buf, st->edit_cursor);
-            memmove(st->edit_buf + prev, st->edit_buf + st->edit_cursor,
-                    len - st->edit_cursor + 1);
-            st->edit_cursor = prev;
-            st->edit_anchor = prev;
-            mark_dirty(app);
-        }
-        return;
-    }
-    if (sym == XKB_KEY_Delete) {
-        if (edit_delete_selection(st)) {
-            mark_dirty(app);
-        } else if (st->edit_cursor < len) {
-            size_t next = utf8_next_pos(st->edit_buf, len, st->edit_cursor);
-            memmove(st->edit_buf + st->edit_cursor, st->edit_buf + next,
-                    len - next + 1);
-            st->edit_anchor = st->edit_cursor;
-            mark_dirty(app);
-        }
-        return;
-    }
-    if (sym == XKB_KEY_Left) {
-        if (!shift && st->edit_anchor != st->edit_cursor) {
-            size_t lo = st->edit_anchor < st->edit_cursor ? st->edit_anchor : st->edit_cursor;
-            st->edit_cursor = lo;
-            st->edit_anchor = lo;
-            mark_dirty(app);
-        } else if (st->edit_cursor > 0) {
-            st->edit_cursor = utf8_prev_pos(st->edit_buf, st->edit_cursor);
-            if (!shift) st->edit_anchor = st->edit_cursor;
-            mark_dirty(app);
-        }
-        return;
-    }
-    if (sym == XKB_KEY_Right) {
-        if (!shift && st->edit_anchor != st->edit_cursor) {
-            size_t hi = st->edit_anchor > st->edit_cursor ? st->edit_anchor : st->edit_cursor;
-            st->edit_cursor = hi;
-            st->edit_anchor = hi;
-            mark_dirty(app);
-        } else if (st->edit_cursor < len) {
-            st->edit_cursor = utf8_next_pos(st->edit_buf, len, st->edit_cursor);
-            if (!shift) st->edit_anchor = st->edit_cursor;
-            mark_dirty(app);
-        }
-        return;
-    }
-    if (sym == XKB_KEY_Home) {
-        st->edit_cursor = 0;
-        if (!shift) st->edit_anchor = 0;
-        mark_dirty(app);
-        return;
-    }
-    if (sym == XKB_KEY_End) {
-        st->edit_cursor = len;
-        if (!shift) st->edit_anchor = len;
-        mark_dirty(app);
-        return;
-    }
-    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && utf8 && utf8[0]) {
-        size_t ulen = strlen(utf8);
-        bool printable = true;
-        for (size_t i = 0; i < ulen; i++) {
-            if ((unsigned char)utf8[i] < 0x20 || (unsigned char)utf8[i] == 0x7f) {
-                printable = false;
-                break;
-            }
-        }
-        if (printable) {
-            edit_delete_selection(st);
-            len = strlen(st->edit_buf);
-            if (len + ulen < sizeof(st->edit_buf)) {
-                memmove(st->edit_buf + st->edit_cursor + ulen,
-                        st->edit_buf + st->edit_cursor,
-                        len - st->edit_cursor + 1);
-                memcpy(st->edit_buf + st->edit_cursor, utf8, ulen);
-                st->edit_cursor += ulen;
-                st->edit_anchor = st->edit_cursor;
-                mark_dirty(app);
-            }
-        }
-    }
-}
-
 static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, const char *utf8) {
     (void)utf32;
     kdown_app_t *app = (kdown_app_t *)user;
     kdown_state_t *st = &app->st;
 
     if (st->edit_target != EDIT_NONE) {
-        on_edit_key(app, sym, mods, utf8);
+        kbit_ui_key(&app->ui, sym, mods, utf8);
+        mark_dirty(app);
         return;
     }
 
@@ -1107,6 +917,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             if (total > 0 && st->settings_sel + 1 < total) {
                 st->settings_sel++;
                 clamp_scroll(total, st->settings_sel, &st->settings_scroll, vis);
+                st->settings_scroll_px = settings_scroll_px_for_row(st->settings_scroll, app->ui_scale);
                 mark_dirty(app);
             }
             return;
@@ -1115,6 +926,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             if (st->settings_sel > 0) {
                 st->settings_sel--;
                 clamp_scroll(total, st->settings_sel, &st->settings_scroll, vis);
+                st->settings_scroll_px = settings_scroll_px_for_row(st->settings_scroll, app->ui_scale);
                 mark_dirty(app);
             }
             return;
@@ -1206,7 +1018,8 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
                 if (st->cand_count > 0 && st->cand_sel + 1 < st->cand_count) {
                     st->cand_sel++;
-                    clamp_scroll(st->cand_count, st->cand_sel, &st->cand_scroll, vis);
+                    clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
+                                    &st->cand_scroll_px, 44 * app->ui_scale, vis);
                     mark_dirty(app);
                 }
                 return;
@@ -1214,7 +1027,8 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
                 if (st->cand_sel > 0) {
                     st->cand_sel--;
-                    clamp_scroll(st->cand_count, st->cand_sel, &st->cand_scroll, vis);
+                    clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
+                                    &st->cand_scroll_px, 44 * app->ui_scale, vis);
                     mark_dirty(app);
                 }
                 return;
@@ -1259,13 +1073,15 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
     if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
         if (st->dl_count > 0 && st->dl_sel + 1 < st->dl_count) {
             st->dl_sel++;
-            clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
+            clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
+                            &st->dl_scroll_px, 58 * app->ui_scale, vis);
             mark_dirty(app);
         }
     } else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
         if (st->dl_sel > 0) {
             st->dl_sel--;
-            clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
+            clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
+                            &st->dl_scroll_px, 58 * app->ui_scale, vis);
             mark_dirty(app);
         }
     } else if (sym == XKB_KEY_c || sym == XKB_KEY_x) {
@@ -1279,14 +1095,16 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 update_title(app);
             } else {
                 kdown_state_remove_download(st, st->dl_sel);
-                clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
+                clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
+                                &st->dl_scroll_px, 58 * app->ui_scale, vis);
                 mark_dirty(app);
             }
         }
     } else if (sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) {
         if (st->dl_sel < st->dl_count) {
             kdown_state_remove_download(st, st->dl_sel);
-            clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
+            clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
+                            &st->dl_scroll_px, 58 * app->ui_scale, vis);
             pump_downloads_if_ready(app);
             sync_loop_fds(app);
             update_title(app);
@@ -1317,20 +1135,23 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 i++;
             }
         }
-        clamp_scroll(st->dl_count, st->dl_sel, &st->dl_scroll, vis);
+        clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
+                        &st->dl_scroll_px, 58 * app->ui_scale, vis);
         mark_dirty(app);
     }
 }
 
 static void on_pointer_move(void *user, int x, int y) {
     kdown_app_t *app = (kdown_app_t *)user;
-    kbit_ui_mouse_move(&app->ui, x, y);
-    mark_dirty(app);
+    if (kbit_ui_mouse_move(&app->ui, x, y)) {
+        mark_dirty(app);
+    }
 }
 
-static void on_pointer_button(void *user, int x, int y, uint32_t button, bool pressed) {
+static void on_pointer_button_time(void *user, int x, int y, uint32_t button,
+                                   bool pressed, uint32_t time_ms) {
     kdown_app_t *app = (kdown_app_t *)user;
-    kbit_ui_mouse_button(&app->ui, x, y, button, pressed);
+    kbit_ui_mouse_button_time(&app->ui, x, y, button, pressed, time_ms);
     mark_dirty(app);
 }
 
@@ -1340,31 +1161,12 @@ static void on_pointer_leave(void *user) {
     mark_dirty(app);
 }
 
-static void on_scroll(void *user, double delta_y, double px, double py) {
-    (void)px;
-    (void)py;
+static void on_scroll_xy(void *user, double delta_x, double delta_y,
+                         double px, double py) {
     kdown_app_t *app = (kdown_app_t *)user;
-    kdown_state_t *st = &app->st;
-    int step = delta_y > 0.0 ? 1 : (delta_y < 0.0 ? -1 : 0);
-    if (step == 0) return;
-
-    if (st->mode == MODE_PICKER && st->cand_count > 0) {
-        int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER);
-        size_t max_scroll = st->cand_count > (size_t)vis ? st->cand_count - (size_t)vis : 0;
-        if (step > 0 && st->cand_scroll < max_scroll) { st->cand_scroll++; mark_dirty(app); }
-        else if (step < 0 && st->cand_scroll > 0)     { st->cand_scroll--; mark_dirty(app); }
-    } else if (st->mode == MODE_DOWNLOADS && st->dl_count > 0) {
-        int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS);
-        size_t max_scroll = st->dl_count > (size_t)vis ? st->dl_count - (size_t)vis : 0;
-        if (step > 0 && st->dl_scroll < max_scroll) { st->dl_scroll++; mark_dirty(app); }
-        else if (step < 0 && st->dl_scroll > 0)     { st->dl_scroll--; mark_dirty(app); }
-    } else if (st->mode == MODE_SETTINGS) {
-        size_t total = kdown_settings_row_count(st);
-        int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS);
-        size_t max_scroll = total > (size_t)vis ? total - (size_t)vis : 0;
-        if (step > 0 && st->settings_scroll < max_scroll) { st->settings_scroll++; mark_dirty(app); }
-        else if (step < 0 && st->settings_scroll > 0)     { st->settings_scroll--; mark_dirty(app); }
-    }
+    (void)kbit_ui_mouse_move(&app->ui, (int)px, (int)py);
+    kbit_ui_scroll_xy(&app->ui, delta_x, delta_y);
+    mark_dirty(app);
 }
 
 static void on_resize(void *user, int pw, int ph, int scale_120, int ui_scale) {
@@ -1373,13 +1175,17 @@ static void on_resize(void *user, int pw, int ph, int scale_120, int ui_scale) {
     app->pw = pw;
     app->ph = ph;
     app->ui_scale = ui_scale > 0 ? ui_scale : 1;
-    clamp_scroll(app->st.dl_count, app->st.dl_sel, &app->st.dl_scroll,
-                 ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS));
-    clamp_scroll(app->st.cand_count, app->st.cand_sel, &app->st.cand_scroll,
-                 ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER));
+    clamp_scroll_px(app->st.dl_count, app->st.dl_sel, &app->st.dl_scroll,
+                    &app->st.dl_scroll_px, 58 * app->ui_scale,
+                    ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS));
+    clamp_scroll_px(app->st.cand_count, app->st.cand_sel, &app->st.cand_scroll,
+                    &app->st.cand_scroll_px, 44 * app->ui_scale,
+                    ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER));
     clamp_scroll(kdown_settings_row_count(&app->st), app->st.settings_sel,
                  &app->st.settings_scroll,
                  ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS));
+    app->st.settings_scroll_px = settings_scroll_px_for_row(app->st.settings_scroll,
+                                                            app->ui_scale);
     mark_dirty(app);
 }
 
@@ -1729,9 +1535,9 @@ int main(int argc, char **argv) {
     kbit_wl_callbacks_t wcbs = {
         .on_key = on_key,
         .on_pointer_move = on_pointer_move,
-        .on_pointer_button = on_pointer_button,
+        .on_pointer_button_time = on_pointer_button_time,
         .on_pointer_leave = on_pointer_leave,
-        .on_scroll = on_scroll,
+        .on_scroll_xy = on_scroll_xy,
         .on_resize = on_resize,
         .on_drop = on_drop,
         .on_close = on_close,

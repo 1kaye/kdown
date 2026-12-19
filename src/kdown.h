@@ -174,6 +174,7 @@ typedef struct {
     size_t cand_cap;
     size_t cand_sel;
     size_t cand_scroll;
+    int cand_scroll_px;
     kdown_quality_t quality;
     kdown_dl_kind_t picker_kind;
     char picker_dest_override[KDOWN_MAX_PATH];
@@ -184,12 +185,14 @@ typedef struct {
     size_t dl_cap;
     size_t dl_sel;
     size_t dl_scroll;
+    int dl_scroll_px;
     uint32_t next_dl_id;
 
     /* Settings, routing rules & privacy */
     kdown_settings_t settings;
     size_t settings_sel;
     size_t settings_scroll;
+    int settings_scroll_px;
     char new_ext_pending[KDOWN_MAX_EXT];
     bool privacy_proxy_ok;
     bool tor_starting;
@@ -200,29 +203,16 @@ typedef struct {
     char status_msg[KDOWN_MAX_TITLE];
     int64_t status_until_ms;
 
-    /* Inline text editing state */
+    /* Inline text editing state (caret/selection/drag managed by kbit_ui) */
     kdown_edit_target_t edit_target;
     int edit_index;
     char edit_prompt[KDOWN_MAX_STR];
     char edit_buf[KDOWN_MAX_PATH];
     char edit_suffix[KDOWN_MAX_EXT + 2]; /* locked file extension (e.g. ".pdf") */
-    size_t edit_cursor;
-    size_t edit_anchor;                  /* selection anchor (== edit_cursor when none) */
 
     /* Runtime config options */
     int max_concurrent;
     bool file_dialog;
-
-    /* Pointer hover state (logical UI feedback, optional) */
-    bool hover_privacy;
-    bool hover_settings_btn;
-    int hover_quality;      /* -1 when none, else 0..QUAL_COUNT-1 */
-    bool hover_dl_btn;
-    bool hover_cancel_btn;
-    bool hover_picker_name;
-    bool hover_picker_dir;
-    int hover_settings_row; /* -1 when none, else 0..kdown_settings_row_count-1 */
-    int hover_settings_del; /* -1 when none, else ext_rule index */
 } kdown_state_t;
 
 /* Pure UI hit-testing contract between src/ui.c and src/main.c */
@@ -238,7 +228,10 @@ typedef enum {
     HIT_SETTINGS_ROW,
     HIT_SETTINGS_DEL_BTN,
     HIT_PICKER_NAME_BTN,
-    HIT_PICKER_DIR_BTN
+    HIT_PICKER_DIR_BTN,
+    HIT_EDIT_ACTIVE,
+    HIT_EDIT_SUBMIT,
+    HIT_EDIT_CANCEL
 } kdown_hit_kind_t;
 
 typedef struct {

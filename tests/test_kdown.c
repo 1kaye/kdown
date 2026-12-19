@@ -900,7 +900,6 @@ static void test_ui_render_and_hit_test(void) {
     st.edit_target = EDIT_SET_NEW_EXT;
     snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Extension:");
     snprintf(st.edit_buf, sizeof(st.edit_buf), ".iso");
-    st.edit_cursor = 4;
     ui_render(px, w, h, w, 1, &st);
 
     assert(ui_hit_test(w, h, 1, &st, -50, -50).kind == HIT_NONE);
@@ -1143,14 +1142,13 @@ static void test_kbit_headless_ui_and_lint(void) {
     st.edit_target = EDIT_PICKER_NAME;
     snprintf(st.edit_buf, sizeof(st.edit_buf), "custom_video");
     snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".ext");
-    st.edit_anchor = 0;
-    st.edit_cursor = strlen(st.edit_buf);
+    kbit_ui_clear_focus(&t.ui);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
     assert(kbit_test_find(&t, "edit_picker_name") != NULL);
     st.edit_target = EDIT_NONE;
     st.edit_suffix[0] = '\0';
-    st.edit_anchor = 0;
+    kbit_ui_clear_focus(&t.ui);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_download", draw_for_kbit_test, &ctx));
@@ -1175,14 +1173,13 @@ static void test_kbit_headless_ui_and_lint(void) {
     st.edit_target = EDIT_PICKER_NAME;
     snprintf(st.edit_buf, sizeof(st.edit_buf), "renamed_report");
     snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".pdf");
-    st.edit_anchor = 0;
-    st.edit_cursor = strlen(st.edit_buf);
+    kbit_ui_clear_focus(&t.ui);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
     assert(kbit_test_find(&t, "edit_picker_name") != NULL);
     st.edit_target = EDIT_NONE;
     st.edit_suffix[0] = '\0';
-    st.edit_anchor = 0;
+    kbit_ui_clear_focus(&t.ui);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_picker_dir", draw_for_kbit_test, &ctx));
@@ -1203,9 +1200,229 @@ static void test_kbit_headless_ui_and_lint(void) {
     st.edit_target = EDIT_SET_NEW_EXT;
     snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Ext: ");
     snprintf(st.edit_buf, sizeof(st.edit_buf), ".epub");
-    st.edit_cursor = 5;
+    kbit_ui_clear_focus(&t.ui);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
+
+    kdown_state_free(&st);
+    kbit_test_free(&t);
+}
+
+typedef struct {
+    char clip[2048];
+    char primary[2048];
+} mock_clip_t;
+
+static bool mock_clip_read(void *user, char *buf, size_t cap, size_t *out_len) {
+    mock_clip_t *mc = (mock_clip_t *)user;
+    size_t n = strlen(mc->clip);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, mc->clip, n);
+    buf[n] = '\0';
+    if (out_len) *out_len = n;
+    return n > 0;
+}
+
+static bool mock_clip_write(void *user, const char *utf8) {
+    mock_clip_t *mc = (mock_clip_t *)user;
+    snprintf(mc->clip, sizeof(mc->clip), "%s", utf8 ? utf8 : "");
+    return true;
+}
+
+static bool mock_primary_write(void *user, const char *utf8) {
+    mock_clip_t *mc = (mock_clip_t *)user;
+    snprintf(mc->primary, sizeof(mc->primary), "%s", utf8 ? utf8 : "");
+    return true;
+}
+
+static void test_kbit_v03_drag_select_scroll_and_dirty(void) {
+    kbit_test_t t;
+    assert(kbit_test_init(&t, KDOWN_DEFAULT_W, KDOWN_DEFAULT_H, 1));
+    mock_clip_t mc;
+    memset(&mc, 0, sizeof(mc));
+    kbit_ui_set_clipboard(&t.ui, mock_clip_read, mock_clip_write, &mc);
+    kbit_ui_set_primary_cb(&t.ui, NULL, mock_primary_write, &mc);
+
+    kdown_state_t st;
+    kdown_state_init(&st);
+    kdown_state_set_download_dir(&st, "/home/user/Downloads");
+    st.privacy_proxy_ok = true;
+    kbit_test_ctx_t ctx = { .st = &st, .last_hit = { .kind = HIT_NONE, .index = -1 } };
+
+    /* 1. kbit_ui_mouse_move dirty flag over empty background vs widget */
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    const kbit_node_t *set_btn = kbit_test_find(&t, "btn_settings");
+    assert(set_btn != NULL);
+    /* Move onto empty area once to enter, then move inside empty area => false */
+    assert(kbit_ui_mouse_move(&t.ui, 400, 300));
+    assert(!kbit_ui_mouse_move(&t.ui, 410, 305));
+    /* Entering settings button => true; moving inside same button => false */
+    int bx = set_btn->rect.x + set_btn->rect.w / 2;
+    int by = set_btn->rect.y + set_btn->rect.h / 2;
+    assert(kbit_ui_mouse_move(&t.ui, bx, by));
+    assert(!kbit_ui_mouse_move(&t.ui, bx + 2, by + 1));
+
+    /* 2. Drag-to-select & copy in edit_picker_name (locked .pdf suffix preserved) */
+    st.mode = MODE_PICKER;
+    st.picker_kind = DL_KIND_FILE;
+    kdown_candidate_t c;
+    memset(&c, 0, sizeof(c));
+    c.kind = DL_KIND_FILE;
+    c.source = CAND_SRC_FILE;
+    c.selected = true;
+    snprintf(c.url, sizeof(c.url), "https://example.org/files/annual-report.pdf");
+    snprintf(c.filename, sizeof(c.filename), "annual-report.pdf");
+    snprintf(c.dest_dir, sizeof(c.dest_dir), "/home/user/Documents/PDF");
+    snprintf(c.rule_label, sizeof(c.rule_label), ".pdf rule");
+    assert(kdown_state_add_candidate(&st, &c));
+
+    st.edit_target = EDIT_PICKER_NAME;
+    snprintf(st.edit_buf, sizeof(st.edit_buf), "annual-report");
+    snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".pdf");
+    kbit_ui_clear_focus(&t.ui);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    const kbit_node_t *ed = kbit_test_find(&t, "edit_picker_name");
+    assert(ed != NULL);
+    /* inner text starts at ed->rect.x + 8 (pad_x=8) */
+    int ix = ed->rect.x + 8;
+    int iy = ed->rect.y + ed->rect.h / 2;
+    /* Drag across "annual" (first 6 chars * 8px = 48px) */
+    kbit_test_drag_xy(&t, ix, iy, ix + 6 * 8, iy, 6, draw_for_kbit_test, &ctx);
+    kbit_test_key(&t, 'c', KBIT_MOD_CTRL, draw_for_kbit_test, &ctx);
+    assert(strcmp(mc.clip, "annual") == 0);
+    assert(strcmp(st.edit_suffix, ".pdf") == 0);
+
+    /* Double-click on "report" (around char 9) and replace by typing */
+    mc.clip[0] = '\0';
+    kbit_test_dblclick_xy(&t, ix + 9 * 8 + 4, iy, draw_for_kbit_test, &ctx);
+    kbit_test_key(&t, 'c', KBIT_MOD_CTRL, draw_for_kbit_test, &ctx);
+    assert(strcmp(mc.clip, "report") == 0);
+    kbit_test_type(&t, "summary", draw_for_kbit_test, &ctx);
+    assert(strcmp(st.edit_buf, "annual-summary") == 0);
+
+    /* Enter emits HIT_EDIT_SUBMIT; Escape emits HIT_EDIT_CANCEL */
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    kbit_test_key(&t, KBIT_KEY_RETURN, 0, draw_for_kbit_test, &ctx);
+    assert(ctx.last_hit.kind == HIT_EDIT_SUBMIT);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    kbit_test_key(&t, KBIT_KEY_ESCAPE, 0, draw_for_kbit_test, &ctx);
+    assert(ctx.last_hit.kind == HIT_EDIT_CANCEL);
+
+    st.edit_target = EDIT_NONE;
+    st.edit_suffix[0] = '\0';
+    kbit_ui_clear_focus(&t.ui);
+
+    /* 3. Drag-to-select & copy on selectable read-only URL label */
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    const kbit_node_t *url_node = kbit_test_find(&t, "file_url");
+    assert(url_node != NULL);
+    mc.clip[0] = '\0';
+    kbit_test_drag_xy(&t, url_node->rect.x, url_node->rect.y + url_node->rect.h / 2,
+                      url_node->rect.x + 8 * 8, url_node->rect.y + url_node->rect.h / 2,
+                      4, draw_for_kbit_test, &ctx);
+    kbit_test_key(&t, 'c', KBIT_MOD_CTRL, draw_for_kbit_test, &ctx);
+    assert(strcmp(mc.clip, "https://") == 0);
+
+    /* 4. Interactive scrollbar thumb drag & wheel scroll on dl_list */
+    st.mode = MODE_DOWNLOADS;
+    for (int i = 0; i < 20; i++) {
+        char u[64], ti[64];
+        snprintf(u, sizeof(u), "https://example.org/file_%d.bin", i);
+        snprintf(ti, sizeof(ti), "Item %d", i);
+        kdown_dl_t *dl = kdown_state_add_file_download(&st, u, ti,
+                                                       "/home/user/Downloads", "");
+        assert(dl != NULL);
+        if (i == 0) {
+            dl->status = DL_ERROR;
+            snprintf(dl->err_msg, sizeof(dl->err_msg), "HTTP 404 Not Found");
+        }
+    }
+    kbit_ui_clear_focus(&t.ui);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    /* Selectable error message in dl_meta_0 */
+    const kbit_node_t *err_node = kbit_test_find(&t, "dl_meta_0");
+    assert(err_node != NULL);
+    mc.clip[0] = '\0';
+    kbit_test_drag_xy(&t, err_node->rect.x, err_node->rect.y + err_node->rect.h / 2,
+                      err_node->rect.x + 15 * 8, err_node->rect.y + err_node->rect.h / 2,
+                      4, draw_for_kbit_test, &ctx);
+    kbit_test_key(&t, 'c', KBIT_MOD_CTRL, draw_for_kbit_test, &ctx);
+    assert(strstr(mc.clip, "Error: HTTP 404") != NULL);
+
+    /* Wheel scroll down */
+    assert(st.dl_scroll_px == 0);
+    assert(kbit_test_scroll(&t, "dl_list", 2.0, draw_for_kbit_test, &ctx));
+    assert(st.dl_scroll_px > 0);
+    int after_wheel = st.dl_scroll_px;
+
+    /* Scrollbar thumb drag further down (compute current thumb center from scroll_px) */
+    const kbit_node_t *dl_list = kbit_test_find(&t, "dl_list");
+    assert(dl_list != NULL);
+    int sb_x = dl_list->rect.x + dl_list->rect.w - 3;
+    int total_h = 20 * 58;
+    int view_h = dl_list->rect.h;
+    int trk_y = dl_list->rect.y + 2;
+    int trk_h = view_h - 4;
+    int thm_h = (int)(((int64_t)trk_h * view_h) / total_h);
+    int max_scr = total_h - view_h;
+    int thm_y = trk_y + (int)(((int64_t)(trk_h - thm_h) * after_wheel) / max_scr);
+    int y_bot = dl_list->rect.y + view_h - 20;
+    kbit_test_drag_xy(&t, sb_x, thm_y + thm_h / 2, sb_x, y_bot, 6, draw_for_kbit_test, &ctx);
+    assert(st.dl_scroll_px > after_wheel);
+
+    /* Track click above thumb jumps up */
+    int after_drag = st.dl_scroll_px;
+    kbit_test_click_xy(&t, sb_x, dl_list->rect.y + 6, draw_for_kbit_test, &ctx);
+    assert(st.dl_scroll_px < after_drag);
+
+    /* 5. MODE_SETTINGS scrollbar thumb drag + selectable URL copy */
+    st.mode = MODE_SETTINGS;
+    snprintf(st.settings.privacy.proxy_url, sizeof(st.settings.privacy.proxy_url),
+             "socks5h://127.0.0.1:9050");
+    assert(rules_set_ext_rule(&st.settings, "pdf", "/home/user/Documents/PDF"));
+    assert(rules_set_ext_rule(&st.settings, "iso", "/home/user/Downloads/ISO"));
+    assert(rules_set_ext_rule(&st.settings, "epub", "/home/user/Books"));
+    assert(rules_set_ext_rule(&st.settings, "mkv", "/home/user/Videos"));
+    assert(rules_set_ext_rule(&st.settings, "flac", "/home/user/Music"));
+    st.settings_scroll = 0;
+    st.settings_scroll_px = 0;
+    kbit_ui_clear_focus(&t.ui);
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+
+    const kbit_node_t *proxy_val = kbit_test_find(&t, "set_val_3");
+    assert(proxy_val != NULL);
+    mc.clip[0] = '\0';
+    kbit_test_drag_xy(&t, proxy_val->rect.x, proxy_val->rect.y + proxy_val->rect.h / 2,
+                      proxy_val->rect.x + 9 * 8, proxy_val->rect.y + proxy_val->rect.h / 2,
+                      4, draw_for_kbit_test, &ctx);
+    kbit_test_key(&t, 'c', KBIT_MOD_CTRL, draw_for_kbit_test, &ctx);
+    assert(strcmp(mc.clip, "socks5h:/") == 0);
+
+    assert(kbit_test_scroll(&t, NULL, 2.0, draw_for_kbit_test, &ctx));
+    assert(st.settings_scroll_px > 0);
+    int set_after_wheel = st.settings_scroll_px;
+    /* Drag settings scrollbar thumb down */
+    int set_sb_x = KDOWN_DEFAULT_W - 3;
+    int set_top_y = 32 + 34;
+    int set_view_h = KDOWN_DEFAULT_H - 24 - set_top_y;
+    int set_total_h = 3 * 24 + (int)kdown_settings_row_count(&st) * 30;
+    int set_trk_y = set_top_y + 2;
+    int set_trk_h = set_view_h - 4;
+    int set_thm_h = (int)(((int64_t)set_trk_h * set_view_h) / set_total_h);
+    int set_max_scr = set_total_h - set_view_h;
+    int set_thm_y = set_trk_y + (int)(((int64_t)(set_trk_h - set_thm_h) * set_after_wheel) / set_max_scr);
+    kbit_test_drag_xy(&t, set_sb_x, set_thm_y + set_thm_h / 2,
+                      set_sb_x, set_top_y + set_view_h - 10, 6,
+                      draw_for_kbit_test, &ctx);
+    assert(st.settings_scroll_px > set_after_wheel);
 
     kdown_state_free(&st);
     kbit_test_free(&t);
@@ -1226,6 +1443,7 @@ int main(void) {
     RUN_TEST(test_picker_uri_decode);
     RUN_TEST(test_ui_render_and_hit_test);
     RUN_TEST(test_kbit_headless_ui_and_lint);
+    RUN_TEST(test_kbit_v03_drag_select_scroll_and_dirty);
     RUN_TEST(test_cancelled_child_reaper);
     RUN_TEST(test_tor_manager_parse_and_lifecycle);
     printf("All %d unit tests passed.\n", g_pass);

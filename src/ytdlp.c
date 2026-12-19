@@ -27,9 +27,6 @@ void kdown_state_init(kdown_state_t *st) {
     st->next_dl_id = 1;
     st->max_concurrent = 2;
     st->file_dialog = true;
-    st->hover_quality = -1;
-    st->hover_settings_row = -1;
-    st->hover_settings_del = -1;
     rules_default_settings(&st->settings, getenv("HOME"));
     snprintf(st->download_dir, sizeof(st->download_dir), "%s",
              st->settings.cat_dirs[CAT_DEFAULT]);

@@ -434,7 +434,6 @@ static void prop_fuzz_ui(void) {
         if (st.edit_target != EDIT_NONE) {
             snprintf(st.edit_prompt, sizeof(st.edit_prompt), "Prompt %d:", iter);
             snprintf(st.edit_buf, sizeof(st.edit_buf), "/tmp/path_%d", iter);
-            st.edit_cursor = rng_u32((uint32_t)(strlen(st.edit_buf) + 1));
         }
         ui_render(px, w, h, w, scale, &st);
 

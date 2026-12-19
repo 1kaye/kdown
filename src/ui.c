@@ -1,5 +1,6 @@
 #include "ui.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +154,12 @@ static void record_hit(kdown_hit_t *out, kdown_hit_kind_t kind, int index) {
     }
 }
 
+static int clamp_int(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
 static bool reg_region(kbit_ui_t *ui, const char *id, const char *label,
                        kbit_rect_t r, bool text_cursor,
                        kdown_hit_t *out_hit, kdown_hit_kind_t kind, int index) {
@@ -171,6 +178,112 @@ static bool reg_region(kbit_ui_t *ui, const char *id, const char *label,
     return hovered;
 }
 
+static bool reg_region_clipped(kbit_ui_t *ui, const char *id, const char *label,
+                               kbit_rect_t r, kbit_rect_t clip_bounds,
+                               bool text_cursor, kdown_hit_t *out_hit,
+                               kdown_hit_kind_t kind, int index) {
+    kbit_rect_t vis = kbit_rect_intersect(r, clip_bounds);
+    return reg_region(ui, id, label, vis, text_cursor, out_hit, kind, index);
+}
+
+static void push_fixed_layout(kbit_ui_t *ui, kbit_rect_t box, kbit_rect_t *out_prev_clip) {
+    int parent = (ui->stack_depth > 0) ? ui->stack[ui->stack_depth - 1].node_idx : -1;
+    *out_prev_clip = kbit_canvas_clip(&ui->canvas, box);
+    if (ui->stack_depth < KBIT_UI_MAX_STACK) {
+        kbit_layout_t *lay = &ui->stack[ui->stack_depth++];
+        memset(lay, 0, sizeof(*lay));
+        lay->bounds = box;
+        lay->clip = ui->canvas.clip;
+        lay->prev_clip = *out_prev_clip;
+        lay->cur_x = box.x;
+        lay->cur_y = box.y;
+        lay->dir = 0;
+        lay->node_idx = parent;
+    }
+}
+
+static void pop_fixed_layout(kbit_ui_t *ui, kbit_rect_t prev_clip) {
+    if (ui->stack_depth > 1) {
+        ui->stack_depth--;
+    }
+    kbit_canvas_unclip(&ui->canvas, prev_clip);
+}
+
+static void place_selectable_label(kbit_ui_t *ui, const char *id,
+                                   kbit_rect_t box, kbit_rect_t clip_bounds,
+                                   const char *text, uint32_t color) {
+    if (!ui || !text || !text[0] || box.w <= 0 || box.h <= 0) return;
+    int sc = ui->canvas.scale;
+    int lh = KBIT_FONT_H * sc;
+    int ly = box.y + (box.h - lh) / 2;
+    kbit_rect_t target = { box.x, ly, box.w, lh };
+    kbit_rect_t vis = kbit_rect_intersect(target, clip_bounds);
+    if (vis.w <= 0 || vis.h <= 0) return;
+    /* Keep node geometry inside clip_bounds so scrolled rows stay lint-clean */
+    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
+    vis = kbit_rect_intersect(vis, vp);
+    if (vis.w <= 0 || vis.h <= 0) return;
+    if (vis.h < lh) {
+        /* Partially clipped line: draw clipped non-interactively to avoid OOB node */
+        kbit_rect_t prev = kbit_canvas_clip(&ui->canvas, clip_bounds);
+        kbit_draw_text_clipped(&ui->canvas, target.x, target.y, target.w, text, color);
+        kbit_canvas_unclip(&ui->canvas, prev);
+        return;
+    }
+    kbit_rect_t prev;
+    push_fixed_layout(ui, vis, &prev);
+    (void)kbit_label_selectable(ui, id, text, color);
+    pop_fixed_layout(ui, prev);
+}
+
+static void place_text_input(kbit_ui_t *ui, const char *id, kbit_rect_t box,
+                             char *buf, size_t cap, const char *prefix,
+                             const char *suffix, bool select_all,
+                             kdown_hit_t *out_hit) {
+    if (!ui || !id || !buf || cap < 2) return;
+    int sc = ui->canvas.scale;
+    int input_h = KBIT_FONT_H * sc + 8 * sc;
+    if (box.w <= 8 * sc || box.h <= 0) return;
+
+    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
+    kbit_rect_t vis = kbit_rect_intersect(box, vp);
+    if (vis.w <= 8 * sc || vis.h <= 0) return;
+
+    /* Center vertically when container is slightly taller than input_h */
+    kbit_rect_t target = vis;
+    if (target.h > input_h) {
+        target.y += (target.h - input_h) / 2;
+        target.h = input_h;
+    } else if (target.h < input_h) {
+        /* Too small vertically (e.g. tiny fuzz viewport): skip widget allocation */
+        return;
+    }
+
+    const char *prev_focus = kbit_ui_focused_id(ui);
+    bool was_focused = (prev_focus && strcmp(prev_focus, id) == 0);
+    bool submitted = false;
+    kbit_text_input_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.prefix = prefix;
+    opts.locked_suffix = (suffix && suffix[0]) ? suffix : NULL;
+    opts.select_all_on_focus = select_all;
+    opts.auto_focus = true;
+    opts.out_submitted = &submitted;
+
+    kbit_rect_t prev;
+    push_fixed_layout(ui, target, &prev);
+    (void)kbit_text_input_ex(ui, id, buf, cap, 0, &opts);
+    pop_fixed_layout(ui, prev);
+
+    if (submitted) {
+        record_hit(out_hit, HIT_EDIT_SUBMIT, 0);
+    } else if (was_focused && strcmp(kbit_ui_focused_id(ui), id) != 0) {
+        record_hit(out_hit, HIT_EDIT_CANCEL, 0);
+    } else if (ui->mouse_pressed && kbit_rect_contains(target, ui->mouse_x, ui->mouse_y)) {
+        record_hit(out_hit, HIT_EDIT_ACTIVE, 0);
+    }
+}
+
 static void draw_text_centered(kbit_canvas_t *c, int y, int max_w,
                                const char *s, uint32_t rgb) {
     if (!s || max_w <= 0) return;
@@ -180,119 +293,19 @@ static void draw_text_centered(kbit_canvas_t *c, int y, int max_w,
     kbit_draw_text_clipped(c, x, y, max_w, s, rgb);
 }
 
-static int utf8_count_upto(const char *s, size_t byte_pos) {
-    int count = 0;
-    const char *p = s;
-    const char *end = s + byte_pos;
-    while (p < end && *p) {
-        (void)kbit_utf8_next(&p);
-        count++;
-    }
-    return count;
-}
-
-static void draw_inline_input(kbit_canvas_t *c, const kbit_theme_t *t,
-                              kbit_rect_t box, const char *prefix,
-                              const char *buf, size_t cursor,
-                              size_t anchor, const char *suffix) {
-    if (box.w <= 0 || box.h <= 0) return;
-    int sc = c->scale;
-
-    int suf_box_w = 0;
-    if (suffix && suffix[0]) {
-        int want = kbit_font_text_width(suffix, sc) + 14 * sc;
-        if (want < box.w - 48 * sc) {
-            suf_box_w = want;
-        }
-    }
-    kbit_rect_t edit_box = { box.x, box.y, box.w - suf_box_w, box.h };
-
-    kbit_draw_rect(c, edit_box, t->input_bg);
-    kbit_draw_rect_outline(c, edit_box, t->input_focus, sc);
-
-    int ty = box.y + (box.h - KBIT_FONT_H * sc) / 2;
-    if (suf_box_w > 0) {
-        kbit_rect_t sbox = { edit_box.x + edit_box.w, box.y, suf_box_w, box.h };
-        kbit_draw_rect(c, sbox, t->pill_bg);
-        kbit_draw_rect_outline(c, sbox, t->hairline, sc);
-        int stw = kbit_font_text_width(suffix, sc);
-        int sx = sbox.x + (sbox.w - stw) / 2;
-        kbit_draw_text(c, sx, ty, suffix, t->text_sec);
-    }
-
-    int ix = edit_box.x + 6 * sc;
-    int avail = edit_box.w - 12 * sc;
-    if (avail <= 0) return;
-
-    int prefix_w = 0;
-    if (prefix && prefix[0]) {
-        prefix_w = kbit_font_text_width(prefix, sc);
-        if (prefix_w < avail - 2 * KBIT_FONT_W * sc) {
-            kbit_draw_text(c, ix, ty, prefix, t->text_sec);
-        } else {
-            prefix_w = 0;
-        }
-    }
-
-    int text_x = ix + prefix_w;
-    int text_w = avail - prefix_w;
-    int adv = KBIT_FONT_W * sc;
-    int max_chars = text_w / adv;
-    if (max_chars <= 0) return;
-
-    const char *s = buf ? buf : "";
-    size_t len = strlen(s);
-    size_t cur = cursor <= len ? cursor : len;
-    size_t anc = anchor <= len ? anchor : len;
-
-    int cur_chars = utf8_count_upto(s, cur);
-    int anc_chars = utf8_count_upto(s, anc);
-    int sel_lo = cur_chars < anc_chars ? cur_chars : anc_chars;
-    int sel_hi = cur_chars > anc_chars ? cur_chars : anc_chars;
-
-    int skip_chars = (cur_chars >= max_chars) ? (cur_chars - (max_chars - 1)) : 0;
-    const char *p = s;
-    for (int i = 0; i < skip_chars && *p; i++) (void)kbit_utf8_next(&p);
-
-    kbit_rect_t prev_clip = kbit_canvas_clip(c, (kbit_rect_t){ text_x, edit_box.y, text_w, edit_box.h });
-    int drawn = 0;
-    int cx = text_x;
-    uint32_t cp;
-    while (drawn < max_chars && (cp = kbit_utf8_next(&p)) != 0) {
-        int ch_idx = skip_chars + drawn;
-        bool in_sel = (sel_lo < sel_hi && ch_idx >= sel_lo && ch_idx < sel_hi);
-        if (in_sel) {
-            kbit_draw_rect(c, (kbit_rect_t){ cx, ty, adv, KBIT_FONT_H * sc }, t->accent);
-        }
-        if (c->px) {
-            kbit_font_draw_glyph(c->px, c->w, c->h, c->stride, cx, ty, cp,
-                                 in_sel ? t->bg : t->text_pri, sc);
-        }
-        cx += adv;
-        drawn++;
-    }
-    kbit_canvas_unclip(c, prev_clip);
-
-    int cur_col = cur_chars - skip_chars;
-    if (cur_col < 0) cur_col = 0;
-    if (cur_col > max_chars) cur_col = max_chars;
-    int cur_x = text_x + cur_col * adv;
-    if (sel_lo == sel_hi && cur_x + 2 * sc <= edit_box.x + edit_box.w - 2 * sc) {
-        kbit_draw_rect(c, (kbit_rect_t){ cur_x, ty + sc, 2 * sc, (KBIT_FONT_H - 2) * sc },
-                       t->accent);
-    }
-}
-
-static void draw_list_scrollbar(kbit_canvas_t *c, const kbit_theme_t *t,
-                                int y, int h, size_t total, size_t visible, size_t scroll) {
-    if (total <= visible || visible == 0 || h <= 0) return;
-    int sc = c->scale;
-    int sb_w = 3 * sc;
-    int sb_x = c->w - sb_w - 2 * sc;
-    if (sb_x < 0 || h <= 4 * sc) return;
-    kbit_rect_t track = { sb_x, y + 2 * sc, sb_w, h - 4 * sc };
-    kbit_draw_scrollbar(c, track, (int)total, (int)visible, (int)scroll,
-                        t->scroll_trk, t->scroll_thm);
+static void place_text_centered_selectable(kbit_ui_t *ui, const char *id,
+                                           int y, int max_w, const char *s,
+                                           uint32_t rgb) {
+    if (!ui || !s || !s[0] || max_w <= 0) return;
+    int sc = ui->canvas.scale;
+    int tw = kbit_font_text_width(s, sc);
+    if (tw > max_w) tw = max_w;
+    if (tw <= 0) tw = max_w;
+    int x = (ui->canvas.w - tw) / 2;
+    if (x < 0) x = 0;
+    kbit_rect_t box = { x, y, tw, KBIT_FONT_H * sc };
+    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
+    place_selectable_label(ui, id, box, vp, s, rgb);
 }
 
 static int settings_section_for_row(size_t row) {
@@ -552,7 +565,7 @@ static void render_top_bar(kbit_ui_t *ui, const ui_layout_t *L,
     if (L->privacy_rect.w > 0 && L->privacy_rect.h > 0) {
         privacy_badge_t pb = compute_privacy_badge(t, st);
         bool hov = reg_region(ui, "privacy_badge", pb.label, L->privacy_rect, false,
-                              hit, HIT_PRIVACY_BADGE, 0) || st->hover_privacy;
+                              hit, HIT_PRIVACY_BADGE, 0);
         kbit_rect_t r = L->privacy_rect;
         kbit_draw_rect(c, r, hov ? t->hover_bg : pb.bg);
         kbit_draw_rect_outline(c, r, hov ? pb.fg : pb.bdr, sc);
@@ -564,7 +577,7 @@ static void render_top_bar(kbit_ui_t *ui, const ui_layout_t *L,
     /* [Rules/Settings] button */
     if (L->settings_btn.w > 0 && L->settings_btn.h > 0) {
         bool hov = reg_region(ui, "btn_settings", "Rules/Settings", L->settings_btn, false,
-                              hit, HIT_SETTINGS_BTN, 0) || st->hover_settings_btn;
+                              hit, HIT_SETTINGS_BTN, 0);
         draw_pill_btn(c, t, L->settings_btn, "Rules/Settings",
                       st->mode == MODE_SETTINGS, hov, false);
     }
@@ -588,9 +601,9 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
 
     const char *hint = "";
     if (st->edit_target == EDIT_PICKER_NAME) {
-        hint = "Type to replace   Ctrl+A select all   Enter save   Esc cancel";
+        hint = "Type to replace   Ctrl+A/C/X/V   Enter save   Esc cancel";
     } else if (st->edit_target != EDIT_NONE) {
-        hint = "Enter save   Esc cancel   Ctrl+A select all   Ctrl+U clear";
+        hint = "Enter save   Esc cancel   Ctrl+A/C/X/V   Ctrl+U clear";
     } else if (st->mode == MODE_DOWNLOADS) {
         hint = "Ctrl+V paste   s settings   x cancel/remove   j/k select   q quit";
     } else if (st->mode == MODE_PROBING) {
@@ -608,7 +621,8 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
 }
 
 static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
-                             const kdown_state_t *st, kdown_hit_t *hit) {
+                             kdown_state_t *st, int *dl_scroll_px,
+                             kdown_hit_t *hit) {
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
@@ -623,32 +637,54 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
         draw_text_centered(c, mid_y + 14 * sc, max_w,
                            "Ctrl+V (paste) \xC2\xB7 s (rules, folders & privacy)",
                            t->text_dim);
+        *dl_scroll_px = 0;
+        st->dl_scroll = 0;
         return;
     }
 
+    if (L->dl_list_h <= 0 || c->w <= 0) return;
+
+    kbit_rect_t list_box = { 0, L->dl_list_y, c->w, L->dl_list_h };
+    kbit_rect_t prev_clip;
+    push_fixed_layout(ui, list_box, &prev_clip);
+
+    kbit_scroll_state_t lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.scroll_px = *dl_scroll_px;
+    lst.selected_idx = (int)st->dl_sel;
+    kbit_scroll_list_begin(ui, "dl_list", &lst, (int)st->dl_count, DL_ROW_H, L->dl_list_h);
+
+    /* Make list items children of dl_list so lint ignores intentional nesting */
+    kbit_layout_t *cur_lay = &ui->stack[ui->stack_depth - 1];
+    int saved_parent = cur_lay->node_idx;
+    cur_lay->node_idx = lst.list_node_idx;
+
     int vis = L->dl_row_h > 0 ? (L->dl_list_h / L->dl_row_h) : 0;
     if (vis < 1) vis = 1;
-    size_t start = st->dl_scroll < st->dl_count ? st->dl_scroll : 0;
-    int sb_reserve = (st->dl_count > (size_t)vis) ? 8 * sc : 0;
+    int sb_reserve = (st->dl_count > (size_t)vis ||
+                      (int64_t)st->dl_count * L->dl_row_h > L->dl_list_h) ? 8 * sc : 0;
     int content_r = c->w - L->pad_x - sb_reserve;
 
-    for (size_t i = start; i < st->dl_count; i++) {
-        int ry = L->dl_list_y + (int)(i - start) * L->dl_row_h;
-        if (ry >= L->bot_y) break;
+    for (int idx = lst.visible_first; idx < lst.visible_last; idx++) {
+        size_t i = (size_t)idx;
+        int ry = lst.list_rect.y + idx * L->dl_row_h - lst.scroll_px;
         int rh = L->dl_row_h;
-        if (ry + rh > L->bot_y) rh = L->bot_y - ry;
-        if (rh <= 0) break;
+        if (ry + rh <= lst.list_rect.y || ry >= lst.list_rect.y + lst.list_rect.h) continue;
 
         const kdown_dl_t *dl = &st->dls[i];
         bool selected = (i == st->dl_sel);
         kbit_rect_t row_r = { 0, ry, c->w - sb_reserve, rh };
+        int y2 = ry + 39 * sc;
+        kbit_rect_t row_hit_r = { 0, ry, c->w - sb_reserve, (y2 - ry) > 0 ? (y2 - ry - sc) : rh };
 
         char id[32];
         snprintf(id, sizeof(id), "dl_row_%zu", i);
         const char *title = dl->title[0] ? dl->title :
                             (dl->filename[0] ? dl->filename :
                             (dl->url[0] ? dl->url : "Untitled"));
-        bool hov = reg_region(ui, id, title, row_r, false, hit, HIT_DL_ROW, (int)i);
+
+        bool hov = reg_region_clipped(ui, id, title, row_hit_r, lst.list_rect,
+                                      false, hit, HIT_DL_ROW, (int)i);
 
         if (selected) {
             kbit_draw_rect(c, row_r, t->row_sel);
@@ -733,8 +769,7 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
                                pct / 100.0f, t->track_bg, fill_col);
         }
 
-        /* Line 2: destination path or error + size */
-        int y2 = ry + 39 * sc;
+        /* Line 2: selectable destination path / error + size */
         if (y2 + KBIT_FONT_H * sc <= ry + rh + 2 * sc) {
             int size_w = dl->size_str[0] ? kbit_font_text_width(dl->size_str, sc) : 0;
             int meta_max = content_r - L->pad_x;
@@ -742,31 +777,41 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
                 kbit_draw_text(c, content_r - size_w, y2, dl->size_str, t->text_dim);
                 meta_max -= (size_w + 12 * sc);
             }
-            if (dl->status == DL_ERROR && dl->err_msg[0]) {
-                char err_line[KDOWN_MAX_TITLE + 16];
-                if (strncmp(dl->err_msg, "Error:", 6) == 0) {
-                    snprintf(err_line, sizeof(err_line), "%s", dl->err_msg);
-                } else {
-                    snprintf(err_line, sizeof(err_line), "Error: %s", dl->err_msg);
+            if (meta_max > 0) {
+                char mid[32];
+                snprintf(mid, sizeof(mid), "dl_meta_%zu", i);
+                kbit_rect_t mbox = { L->pad_x, y2, meta_max, KBIT_FONT_H * sc };
+                if (dl->status == DL_ERROR && dl->err_msg[0]) {
+                    char err_line[KDOWN_MAX_TITLE + 16];
+                    if (strncmp(dl->err_msg, "Error:", 6) == 0) {
+                        snprintf(err_line, sizeof(err_line), "%s", dl->err_msg);
+                    } else {
+                        snprintf(err_line, sizeof(err_line), "Error: %s", dl->err_msg);
+                    }
+                    place_selectable_label(ui, mid, mbox, lst.list_rect, err_line, t->prog_err);
+                } else if (dl->dest_dir[0]) {
+                    char short_dest[KDOWN_MAX_PATH];
+                    char meta_line[KDOWN_MAX_PATH + KDOWN_MAX_RULE_LABEL + 16];
+                    shorten_home_path(dl->dest_dir, short_dest, sizeof(short_dest));
+                    if (dl->rule_label[0]) {
+                        snprintf(meta_line, sizeof(meta_line), "-> %s  [%s]", short_dest, dl->rule_label);
+                    } else {
+                        snprintf(meta_line, sizeof(meta_line), "-> %s", short_dest);
+                    }
+                    place_selectable_label(ui, mid, mbox, lst.list_rect, meta_line, t->text_dim);
+                } else if (dl->filename[0]) {
+                    place_selectable_label(ui, mid, mbox, lst.list_rect, dl->filename, t->text_dim);
                 }
-                kbit_draw_text_clipped(c, L->pad_x, y2, meta_max, err_line, t->prog_err);
-            } else if (dl->dest_dir[0]) {
-                char short_dest[KDOWN_MAX_PATH];
-                char meta_line[KDOWN_MAX_PATH + KDOWN_MAX_RULE_LABEL + 16];
-                shorten_home_path(dl->dest_dir, short_dest, sizeof(short_dest));
-                if (dl->rule_label[0]) {
-                    snprintf(meta_line, sizeof(meta_line), "-> %s  [%s]", short_dest, dl->rule_label);
-                } else {
-                    snprintf(meta_line, sizeof(meta_line), "-> %s", short_dest);
-                }
-                kbit_draw_text_clipped(c, L->pad_x, y2, meta_max, meta_line, t->text_dim);
-            } else if (dl->filename[0]) {
-                kbit_draw_text_clipped(c, L->pad_x, y2, meta_max, dl->filename, t->text_dim);
             }
         }
     }
 
-    draw_list_scrollbar(c, t, L->dl_list_y, L->dl_list_h, st->dl_count, (size_t)vis, start);
+    cur_lay->node_idx = saved_parent;
+    kbit_scroll_list_end(ui, &lst);
+    pop_fixed_layout(ui, prev_clip);
+
+    *dl_scroll_px = lst.scroll_px;
+    st->dl_scroll = (L->dl_row_h > 0) ? (size_t)(lst.scroll_px / L->dl_row_h) : 0;
 }
 
 static void render_probing(kbit_ui_t *ui, const ui_layout_t *L,
@@ -786,17 +831,19 @@ static void render_probing(kbit_ui_t *ui, const ui_layout_t *L,
         draw_text_centered(c, mid_y - 44 * sc, max_w, "Fetching videos...", t->text_pri);
     }
     if (st->probe_url[0]) {
-        draw_text_centered(c, mid_y - 16 * sc, max_w, st->probe_url, t->text_sec);
+        place_text_centered_selectable(ui, "probe_url", mid_y - 16 * sc,
+                                       max_w, st->probe_url, t->text_sec);
     }
     if (st->probe_err[0]) {
-        draw_text_centered(c, mid_y + 8 * sc, max_w, st->probe_err, t->prog_err);
+        place_text_centered_selectable(ui, "probe_err", mid_y + 8 * sc,
+                                       max_w, st->probe_err, t->prog_err);
     } else {
         draw_text_centered(c, mid_y + 8 * sc, max_w, "Esc to cancel", t->text_dim);
     }
 
     if (L->probe_cancel_btn.w > 0 && L->probe_cancel_btn.h > 0) {
         bool hov = reg_region(ui, "btn_cancel", "Cancel", L->probe_cancel_btn, false,
-                              hit, HIT_CANCEL_BTN, 0) || st->hover_cancel_btn;
+                              hit, HIT_CANCEL_BTN, 0);
         draw_pill_btn(c, t, L->probe_cancel_btn, "Cancel", false, hov, false);
     }
 }
@@ -813,6 +860,7 @@ static const char *picker_resolved_dir(const kdown_state_t *st) {
 static void render_picker_footer(kbit_ui_t *ui, const ui_layout_t *L,
                                  const kdown_state_t *st, const char *left_info,
                                  bool dl_enabled, kdown_hit_t *hit) {
+    (void)st;
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
@@ -830,21 +878,23 @@ static void render_picker_footer(kbit_ui_t *ui, const ui_layout_t *L,
 
     if (L->cancel_btn.w > 0 && L->cancel_btn.h > 0) {
         bool hov = reg_region(ui, "btn_cancel", "Cancel", L->cancel_btn, false,
-                              hit, HIT_CANCEL_BTN, 0) || st->hover_cancel_btn;
+                              hit, HIT_CANCEL_BTN, 0);
         draw_pill_btn(c, t, L->cancel_btn, "Cancel", false, hov, false);
     }
     if (L->dl_btn.w > 0 && L->dl_btn.h > 0) {
         bool hov = reg_region(ui, "btn_download", "Download", L->dl_btn, false,
-                              hit, HIT_DOWNLOAD_BTN, 0) || st->hover_dl_btn;
+                              hit, HIT_DOWNLOAD_BTN, 0);
         draw_pill_btn(c, t, L->dl_btn, "Download", dl_enabled, hov, !dl_enabled);
     }
 }
 
 static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
-                               const kdown_state_t *st, kdown_hit_t *hit) {
+                               const kdown_state_t *st, char *edit_buf,
+                               size_t edit_cap, kdown_hit_t *hit) {
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
+    kbit_rect_t vp = { 0, L->cand_list_y, c->w, L->cand_list_h };
 
     kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_hdr_y, c->w, L->pick_hdr_h }, t->sub_bg);
     kbit_draw_hline(c, 0, L->pick_hdr_y + L->pick_hdr_h - sc, c->w, t->hairline, sc);
@@ -881,36 +931,38 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
         if (y + row_h <= L->pick_act_y) {
             int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
             kbit_draw_text(c, L->pad_x, ty, "File", t->text_dim);
-            bool editing = (st->edit_target == EDIT_PICKER_NAME);
-            bool hov = reg_region(ui, editing ? "edit_picker_name" : "btn_picker_name",
-                                  "Rename (n)", L->file_name_box, editing,
-                                  hit, HIT_PICKER_NAME_BTN, 0) || st->hover_picker_name;
-            if (editing) {
-                draw_inline_input(c, t, L->file_name_box, NULL, st->edit_buf,
-                                  st->edit_cursor, st->edit_anchor, st->edit_suffix);
+            if (st->edit_target == EDIT_PICKER_NAME) {
+                place_text_input(ui, "edit_picker_name", L->file_name_box,
+                                 edit_buf, edit_cap, NULL, st->edit_suffix, true, hit);
             } else {
                 int name_max = val_max;
                 if (L->picker_name_btn.w > 0) {
                     name_max = L->picker_name_btn.x - val_x - 10 * sc;
+                    bool hov = reg_region(ui, "btn_picker_name", "Rename (n)",
+                                          L->picker_name_btn, false, hit, HIT_PICKER_NAME_BTN, 0);
                     draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, hov, false);
                 }
                 if (name_max > 0) {
-                    kbit_draw_text_clipped(c, val_x, ty, name_max, fname, t->text_pri);
+                    place_selectable_label(ui, "file_name",
+                                           (kbit_rect_t){ val_x, y, name_max, row_h },
+                                           vp, fname, t->text_pri);
                 }
             }
             kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
         }
         y += row_h;
 
-        /* Rows 1..2: URL, Rule */
+        /* Rows 1..2: Selectable URL, Rule */
         const char *labels[2] = { "URL", "Rule" };
+        const char *ids[2]    = { "file_url", "file_rule" };
         const char *vals[2]   = { cand->url, rl };
-        uint32_t cols[2]      = { t->text_sec, t->text_sec };
         for (int r = 0; r < 2; r++) {
             if (y + row_h <= L->pick_act_y) {
                 int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
                 kbit_draw_text(c, L->pad_x, ty, labels[r], t->text_dim);
-                kbit_draw_text_clipped(c, val_x, ty, val_max, vals[r], cols[r]);
+                place_selectable_label(ui, ids[r],
+                                       (kbit_rect_t){ val_x, y, val_max, row_h },
+                                       vp, vals[r], t->text_sec);
                 kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
             }
             y += row_h;
@@ -920,13 +972,9 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
         if (y + row_h <= L->pick_act_y) {
             int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
             kbit_draw_text(c, L->pad_x, ty, "Folder", t->text_dim);
-            bool editing = (st->edit_target == EDIT_PICKER_DIR);
-            bool hov = reg_region(ui, editing ? "edit_picker_dir" : "btn_picker_dir",
-                                  "Change (d)", L->file_dir_box, editing,
-                                  hit, HIT_PICKER_DIR_BTN, 0) || st->hover_picker_dir;
-            if (editing) {
-                draw_inline_input(c, t, L->file_dir_box, NULL, st->edit_buf,
-                                  st->edit_cursor, st->edit_anchor, NULL);
+            if (st->edit_target == EDIT_PICKER_DIR) {
+                place_text_input(ui, "edit_picker_dir", L->file_dir_box,
+                                 edit_buf, edit_cap, NULL, NULL, false, hit);
             } else {
                 char short_dir[KDOWN_MAX_PATH];
                 char dest_line[KDOWN_MAX_PATH + 8];
@@ -935,10 +983,14 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
                 int path_max = val_max;
                 if (L->picker_dir_btn.w > 0) {
                     path_max = L->picker_dir_btn.x - val_x - 10 * sc;
+                    bool hov = reg_region(ui, "btn_picker_dir", "Change (d)",
+                                          L->picker_dir_btn, false, hit, HIT_PICKER_DIR_BTN, 0);
                     draw_pill_btn(c, t, L->picker_dir_btn, "Change (d)", false, hov, false);
                 }
                 if (path_max > 0) {
-                    kbit_draw_text_clipped(c, val_x, ty, path_max, dest_line, t->text_pri);
+                    place_selectable_label(ui, "file_folder",
+                                           (kbit_rect_t){ val_x, y, path_max, row_h },
+                                           vp, dest_line, t->text_pri);
                 }
             }
             kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
@@ -964,7 +1016,9 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
                          pb.label, mlbl,
                          st->settings.privacy.https_only ? "  [HTTPS-only]" : "");
             }
-            kbit_draw_text_clipped(c, val_x, ty, val_max, priv_line, pb.fg);
+            place_selectable_label(ui, "file_privacy",
+                                   (kbit_rect_t){ val_x, y, val_max, row_h },
+                                   vp, priv_line, pb.fg);
         }
     }
 
@@ -976,9 +1030,10 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
 }
 
 static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
-                          const kdown_state_t *st, kdown_hit_t *hit) {
+                          kdown_state_t *st, char *edit_buf, size_t edit_cap,
+                          int *cand_scroll_px, kdown_hit_t *hit) {
     if (st->picker_kind == DL_KIND_FILE) {
-        render_picker_file(ui, L, st, hit);
+        render_picker_file(ui, L, st, edit_buf, edit_cap, hit);
         return;
     }
 
@@ -1003,8 +1058,7 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
         const char *lbl = kdown_quality_label((kdown_quality_t)i);
         char pid[24];
         snprintf(pid, sizeof(pid), "qual_pill_%d", i);
-        bool hov = reg_region(ui, pid, lbl, r, false, hit, HIT_QUALITY_PILL, i) ||
-                   (st->hover_quality == i);
+        bool hov = reg_region(ui, pid, lbl, r, false, hit, HIT_QUALITY_PILL, i);
         draw_pill_btn(c, t, r, lbl, st->quality == (kdown_quality_t)i, hov, false);
     }
 
@@ -1015,68 +1069,85 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
         if (st->edit_target == EDIT_PICKER_NAME) {
             kbit_rect_t box = { L->pad_x, L->pick_dir_y + 3 * sc,
                                 c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
-            (void)reg_region(ui, "edit_picker_name", "Name", box, true,
-                             hit, HIT_PICKER_NAME_BTN, 0);
-            draw_inline_input(c, t, box, "Name: ", st->edit_buf,
-                              st->edit_cursor, st->edit_anchor, st->edit_suffix);
+            place_text_input(ui, "edit_picker_name", box, edit_buf, edit_cap,
+                             "Name: ", st->edit_suffix, true, hit);
         } else if (st->edit_target == EDIT_PICKER_DIR) {
             kbit_rect_t box = { L->pad_x, L->pick_dir_y + 3 * sc,
                                 c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
-            (void)reg_region(ui, "edit_picker_dir", "Folder", box, true,
-                             hit, HIT_PICKER_DIR_BTN, 0);
-            draw_inline_input(c, t, box, "Folder: ", st->edit_buf,
-                              st->edit_cursor, st->edit_anchor, NULL);
+            place_text_input(ui, "edit_picker_dir", box, edit_buf, edit_cap,
+                             "Folder: ", NULL, false, hit);
         } else {
-            int dty = L->pick_dir_y + (L->pick_dir_h - KBIT_FONT_H * sc) / 2;
             char short_dir[KDOWN_MAX_PATH];
             char dest_line[KDOWN_MAX_PATH + 24];
             shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
             snprintf(dest_line, sizeof(dest_line), "Save to: -> %s", short_dir);
-            int right_x = L->picker_name_btn.w > 0 ? L->picker_name_btn.x :
+            int right_x = (L->picker_name_btn.w > 0 && st->cand_count > 0) ? L->picker_name_btn.x :
                           (L->picker_dir_btn.w > 0 ? L->picker_dir_btn.x : c->w - L->pad_x);
             int max_w = right_x - L->pad_x - 10 * sc;
             if (max_w > 0) {
-                kbit_draw_text_clipped(c, L->pad_x, dty, max_w, dest_line, t->text_sec);
+                place_selectable_label(ui, "picker_dir_lbl",
+                                       (kbit_rect_t){ L->pad_x, L->pick_dir_y, max_w, L->pick_dir_h },
+                                       (kbit_rect_t){ 0, L->pick_dir_y, c->w, L->pick_dir_h },
+                                       dest_line, t->text_sec);
             }
             if (L->picker_name_btn.w > 0 && st->cand_count > 0) {
                 bool nhov = reg_region(ui, "btn_picker_name", "Rename (n)", L->picker_name_btn,
-                                       false, hit, HIT_PICKER_NAME_BTN, 0) || st->hover_picker_name;
+                                       false, hit, HIT_PICKER_NAME_BTN, 0);
                 draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, nhov, false);
             }
             if (L->picker_dir_btn.w > 0) {
                 bool hov = reg_region(ui, "btn_picker_dir", "Folder (d)", L->picker_dir_btn, false,
-                                      hit, HIT_PICKER_DIR_BTN, 0) || st->hover_picker_dir;
+                                      hit, HIT_PICKER_DIR_BTN, 0);
                 draw_pill_btn(c, t, L->picker_dir_btn, "Folder (d)", false, hov, false);
             }
         }
     }
 
-    int vis = L->cand_row_h > 0 ? (L->cand_list_h / L->cand_row_h) : 0;
-    if (vis < 1) vis = 1;
-
     if (st->cand_count == 0) {
         int mid_y = L->cand_list_y + (L->cand_list_h - KBIT_FONT_H * sc) / 2;
         draw_text_centered(c, mid_y, c->w - 2 * L->pad_x, "No videos found", t->text_sec);
-    } else {
-        size_t start = st->cand_scroll < st->cand_count ? st->cand_scroll : 0;
-        int sb_reserve = (st->cand_count > (size_t)vis) ? 8 * sc : 0;
+        *cand_scroll_px = 0;
+        st->cand_scroll = 0;
+    } else if (L->cand_list_h > 0 && c->w > 0) {
+        kbit_rect_t list_box = { 0, L->cand_list_y, c->w, L->cand_list_h };
+        kbit_rect_t prev_clip;
+        push_fixed_layout(ui, list_box, &prev_clip);
+
+        kbit_scroll_state_t lst;
+        memset(&lst, 0, sizeof(lst));
+        lst.scroll_px = *cand_scroll_px;
+        lst.selected_idx = (int)st->cand_sel;
+        kbit_scroll_list_begin(ui, "cand_list", &lst, (int)st->cand_count,
+                               CAND_ROW_H, L->cand_list_h);
+
+        kbit_layout_t *cur_lay = &ui->stack[ui->stack_depth - 1];
+        int saved_parent = cur_lay->node_idx;
+        cur_lay->node_idx = lst.list_node_idx;
+
+        int vis = L->cand_row_h > 0 ? (L->cand_list_h / L->cand_row_h) : 0;
+        if (vis < 1) vis = 1;
+        int sb_reserve = (st->cand_count > (size_t)vis ||
+                          (int64_t)st->cand_count * L->cand_row_h > L->cand_list_h) ? 8 * sc : 0;
         int content_r = c->w - L->pad_x - sb_reserve;
 
-        for (size_t i = start; i < st->cand_count; i++) {
-            int ry = L->cand_list_y + (int)(i - start) * L->cand_row_h;
-            if (ry >= L->pick_act_y) break;
+        for (int idx = lst.visible_first; idx < lst.visible_last; idx++) {
+            size_t i = (size_t)idx;
+            int ry = lst.list_rect.y + idx * L->cand_row_h - lst.scroll_px;
             int rh = L->cand_row_h;
-            if (ry + rh > L->pick_act_y) rh = L->pick_act_y - ry;
-            if (rh <= 0) break;
+            if (ry + rh <= lst.list_rect.y || ry >= lst.list_rect.y + lst.list_rect.h) continue;
 
             const kdown_candidate_t *cand = &st->cands[i];
             bool focused = (i == st->cand_sel);
             kbit_rect_t row_r = { 0, ry, c->w - sb_reserve, rh };
+            int y1 = ry + 6 * sc;
+            int y2 = ry + 24 * sc;
+            kbit_rect_t row_hit_r = { 0, ry, c->w - sb_reserve, y2 - ry - sc };
             const char *title = cand->title[0] ? cand->title : cand->url;
 
             char cid[32];
             snprintf(cid, sizeof(cid), "cand_row_%zu", i);
-            bool hov = reg_region(ui, cid, title, row_r, false, hit, HIT_CAND_ROW, (int)i);
+            bool hov = reg_region_clipped(ui, cid, title, row_hit_r, lst.list_rect,
+                                          false, hit, HIT_CAND_ROW, (int)i);
 
             if (focused) {
                 kbit_draw_rect(c, row_r, t->row_sel);
@@ -1086,8 +1157,6 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
                 kbit_draw_hline(c, L->pad_x, ry + rh - sc, content_r - L->pad_x, t->row_sep, sc);
             }
 
-            int y1 = ry + 6 * sc;
-            int y2 = ry + 24 * sc;
             const char *chk = cand->selected ? "[x]" : "[ ]";
             kbit_draw_text(c, L->pad_x, y1, chk, cand->selected ? t->accent : t->text_dim);
 
@@ -1108,13 +1177,20 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
                 int sx = kbit_draw_text(c, text_x, y2, src_tag, t->text_dim);
                 const char *detail = cand->format_summary[0] ? cand->format_summary : cand->url;
                 if (detail && detail[0] && sx + 12 * sc < content_r) {
-                    kbit_draw_text_clipped(c, sx + 12 * sc, y2,
-                                           content_r - (sx + 12 * sc), detail, t->text_dim);
+                    char did[32];
+                    snprintf(did, sizeof(did), "cand_detail_%zu", i);
+                    kbit_rect_t dbox = { sx + 12 * sc, y2, content_r - (sx + 12 * sc), KBIT_FONT_H * sc };
+                    place_selectable_label(ui, did, dbox, lst.list_rect, detail, t->text_dim);
                 }
             }
         }
-        draw_list_scrollbar(c, t, L->cand_list_y, L->cand_list_h,
-                            st->cand_count, (size_t)vis, start);
+
+        cur_lay->node_idx = saved_parent;
+        kbit_scroll_list_end(ui, &lst);
+        pop_fixed_layout(ui, prev_clip);
+
+        *cand_scroll_px = lst.scroll_px;
+        st->cand_scroll = (L->cand_row_h > 0) ? (size_t)(lst.scroll_px / L->cand_row_h) : 0;
     }
 
     size_t sel_cnt = kdown_state_selected_cand_count(st);
@@ -1124,80 +1200,37 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
     render_picker_footer(ui, L, st, info, sel_cnt > 0, hit);
 }
 
-typedef struct {
-    int y;
-    int h;
-    kbit_rect_t del_rect;
-    bool has_del;
-    bool has_hdr;
-    int hdr_y;
-    int hdr_sec;
-} set_row_geom_t;
+/* ---- Interactive scrollbar helper for grouped settings view ---- */
 
-static size_t settings_compute_visible_rows(const ui_layout_t *L, int w,
-                                            const kdown_state_t *st,
-                                            size_t *out_start,
-                                            int *out_sb_reserve,
-                                            set_row_geom_t *geoms,
-                                            size_t *row_indices,
-                                            size_t max_items) {
-    size_t ext_cnt = safe_ext_rule_count(st);
-    size_t total = (size_t)SET_ROW_EXT_BASE + ext_cnt + 1;
-    size_t start = (st->settings_scroll < total) ? st->settings_scroll : 0;
-    if (out_start) *out_start = start;
-
-    int vis = ui_visible_rows(L->bot_y + L->bot_h, L->sc, MODE_SETTINGS);
-    if (vis < 1) vis = 1;
-    int sb_reserve = (total > (size_t)vis) ? 8 * L->sc : 0;
-    if (out_sb_reserve) *out_sb_reserve = sb_reserve;
-
-    int sc = L->sc;
-    int list_end = L->set_list_y + L->set_list_h;
-    int y = L->set_list_y;
+static int settings_total_content_h(const ui_layout_t *L, size_t total_rows) {
+    int h = 0;
     int prev_sec = -1;
-    size_t count = 0;
-
-    int del_w = kbit_font_text_width("[x]", sc) + 8 * sc;
-    int del_h = 20 * sc;
-    int content_r = w - L->pad_x - sb_reserve;
-
-    for (size_t i = start; i < total && count < max_items; i++) {
+    for (size_t i = 0; i < total_rows; i++) {
         int sec = settings_section_for_row(i);
-        bool need_hdr = (sec != prev_sec);
-        int hdr_y = y;
-        if (need_hdr) {
-            if (y + L->set_hdr_h > list_end) break;
-            y += L->set_hdr_h;
+        if (sec != prev_sec) {
+            h += L->set_hdr_h;
             prev_sec = sec;
         }
-        if (y >= list_end) break;
-        int rh = L->set_row_h;
-        if (y + rh > list_end) rh = list_end - y;
-        if (rh <= 0) break;
+        h += L->set_row_h;
+    }
+    return h;
+}
 
-        set_row_geom_t g;
-        memset(&g, 0, sizeof(g));
-        g.y = y;
-        g.h = rh;
-        g.has_hdr = need_hdr;
-        g.hdr_y = hdr_y;
-        g.hdr_sec = sec;
-
-        if (i >= (size_t)SET_ROW_EXT_BASE && i < (size_t)SET_ROW_EXT_BASE + ext_cnt) {
-            int dx = content_r - del_w;
-            if (dx > L->pad_x + 40 * sc) {
-                int dh = del_h <= rh ? del_h : rh;
-                g.has_del = true;
-                g.del_rect = (kbit_rect_t){ dx, y + (rh - dh) / 2, del_w, dh };
-            }
+static int settings_row_top_px(const ui_layout_t *L, size_t target_row, size_t total_rows) {
+    int y = 0;
+    int prev_sec = -1;
+    for (size_t i = 0; i < total_rows; i++) {
+        int sec = settings_section_for_row(i);
+        if (sec != prev_sec) {
+            if (i == target_row) return y; /* keep section header visible */
+            y += L->set_hdr_h;
+            prev_sec = sec;
+        } else if (i == target_row) {
+            return y;
         }
-
-        geoms[count] = g;
-        row_indices[count] = i;
-        count++;
         y += L->set_row_h;
     }
-    return count;
+    return y;
 }
 
 static bool settings_row_is_editing(const kdown_state_t *st, size_t row, size_t ext_cnt) {
@@ -1215,7 +1248,8 @@ static bool settings_row_is_editing(const kdown_state_t *st, size_t row, size_t 
 }
 
 static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
-                            const kdown_state_t *st, kdown_hit_t *hit) {
+                            kdown_state_t *st, char *edit_buf, size_t edit_cap,
+                            int *set_scroll_px, kdown_hit_t *hit) {
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
@@ -1239,72 +1273,173 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                                "Settings & Folder Rules", t->text_pri);
     }
 
-    set_row_geom_t geoms[SET_MAX_ROWS];
-    size_t row_indices[SET_MAX_ROWS];
-    size_t start = 0;
-    int sb_reserve = 0;
-    size_t drawn_cnt = settings_compute_visible_rows(L, c->w, st, &start,
-                                                     &sb_reserve, geoms,
-                                                     row_indices, SET_MAX_ROWS);
-
     size_t ext_cnt = safe_ext_rule_count(st);
     size_t total = (size_t)SET_ROW_EXT_BASE + ext_cnt + 1;
+    int total_h = settings_total_content_h(L, total);
+    int view_h = L->set_list_h;
+    int max_scroll = total_h > view_h ? (total_h - view_h) : 0;
+
+    /* Respect direct st->settings_scroll mutations (e.g. from unit tests) */
+    if (*set_scroll_px == 0 && st->settings_scroll > 0) {
+        *set_scroll_px = settings_row_top_px(L, st->settings_scroll, total);
+    }
+    int scroll_px = clamp_int(*set_scroll_px, 0, max_scroll);
+
+    kbit_rect_t list_rect = { 0, L->set_list_y, c->w, view_h };
+    bool has_sb = (total_h > view_h && view_h > 0);
+    int sb_reserve = has_sb ? 8 * sc : 0;
     int content_r = c->w - L->pad_x - sb_reserve;
+
+    /* Interactive scrollbar thumb drag, track jump & fractional wheel scroll */
+    const char *sb_id = "settings_list#sb";
+    kbit_rect_t sb_draw = { c->w - 3 * sc - sc, L->set_list_y + 2 * sc,
+                            3 * sc, view_h > 4 * sc ? view_h - 4 * sc : 0 };
+    kbit_rect_t sb_hit = { c->w - 8 * sc, L->set_list_y, 8 * sc, view_h };
+    bool sb_drag = (ui->scroll_drag_id[0] != '\0' && strcmp(ui->scroll_drag_id, sb_id) == 0);
+    bool sb_hov = false;
+    if (has_sb) {
+        int min_thm = 16 * sc;
+        if (min_thm > sb_draw.h) min_thm = sb_draw.h;
+        int thm_h = (int)(((int64_t)sb_draw.h * view_h) / total_h);
+        if (thm_h < min_thm) thm_h = min_thm;
+        if (thm_h > sb_draw.h) thm_h = sb_draw.h;
+        int avail = sb_draw.h - thm_h;
+        int thm_y = sb_draw.y + (max_scroll > 0 ? (int)(((int64_t)avail * scroll_px) / max_scroll) : 0);
+
+        if (sb_drag) {
+            if (ui->mouse_down && !ui->mouse_released) {
+                if (avail > 0) {
+                    int rel = clamp_int((ui->mouse_y - ui->scroll_drag_offset) - sb_draw.y, 0, avail);
+                    scroll_px = clamp_int((int)(((int64_t)rel * max_scroll + avail / 2) / avail),
+                                          0, max_scroll);
+                }
+                ui->cursor = KBIT_CURSOR_GRABBING;
+                ui->wants_redraw = true;
+            } else {
+                ui->scroll_drag_id[0] = '\0';
+                sb_drag = false;
+            }
+        } else if (ui->mouse_in && kbit_rect_contains(sb_hit, ui->mouse_x, ui->mouse_y)) {
+            sb_hov = true;
+            if (ui->mouse_pressed) {
+                if (ui->mouse_y >= thm_y && ui->mouse_y < thm_y + thm_h) {
+                    snprintf(ui->scroll_drag_id, sizeof(ui->scroll_drag_id), "%s", sb_id);
+                    ui->scroll_drag_offset = ui->mouse_y - thm_y;
+                    ui->scroll_drag_start_off = scroll_px;
+                    sb_drag = true;
+                    ui->cursor = KBIT_CURSOR_GRABBING;
+                    ui->wants_redraw = true;
+                } else {
+                    int page = (view_h > 16 * sc) ? (view_h * 7 / 8) : view_h;
+                    scroll_px = clamp_int(ui->mouse_y < thm_y ? scroll_px - page : scroll_px + page,
+                                          0, max_scroll);
+                    ui->wants_redraw = true;
+                }
+            }
+        }
+        if (!sb_drag && ui->mouse_in && kbit_rect_contains(list_rect, ui->mouse_x, ui->mouse_y) &&
+            ui->scroll_delta != 0.0 && max_scroll > 0) {
+            int step = (int)(ui->scroll_delta * (double)L->set_row_h * 1.5);
+            if (step == 0) step = ui->scroll_delta > 0.0 ? 1 : -1;
+            scroll_px = clamp_int(scroll_px + step, 0, max_scroll);
+            ui->wants_redraw = true;
+        }
+    }
+
+    int list_end = L->set_list_y + view_h;
+    int del_w = kbit_font_text_width("[x]", sc) + 8 * sc;
+    int del_h = 20 * sc;
     int label_col = 180 * sc;
     if (label_col > (content_r - L->pad_x) / 2) label_col = (content_r - L->pad_x) / 2;
     int val_x = L->pad_x + label_col;
     bool drew_new_ext_row = false;
+    size_t first_vis_row = 0;
+    bool got_first_vis = false;
 
-    for (size_t k = 0; k < drawn_cnt; k++) {
-        set_row_geom_t g = geoms[k];
-        size_t row = row_indices[k];
+    kbit_rect_t prev_clip = kbit_canvas_clip(c, list_rect);
+    int y = L->set_list_y - scroll_px;
+    int prev_sec = -1;
 
-        if (g.has_hdr) {
-            if (g.hdr_y > L->set_list_y) {
-                kbit_draw_hline(c, 0, g.hdr_y, c->w - sb_reserve, t->hairline, sc);
+    for (size_t row = 0; row < total; row++) {
+        int sec = settings_section_for_row(row);
+        if (sec != prev_sec) {
+            if (y + L->set_hdr_h > L->set_list_y && y < list_end) {
+                if (y > L->set_list_y) {
+                    kbit_draw_hline(c, 0, y, c->w - sb_reserve, t->hairline, sc);
+                }
+                int hty = y + (L->set_hdr_h - KBIT_FONT_H * sc) / 2 + sc;
+                kbit_draw_text_clipped(c, L->pad_x, hty, content_r - L->pad_x,
+                                       settings_section_title(sec), t->text_dim);
+                kbit_draw_hline(c, L->pad_x, y + L->set_hdr_h - sc,
+                                content_r - L->pad_x, t->hairline, sc);
             }
-            int hty = g.hdr_y + (L->set_hdr_h - KBIT_FONT_H * sc) / 2 + sc;
-            kbit_draw_text_clipped(c, L->pad_x, hty, content_r - L->pad_x,
-                                   settings_section_title(g.hdr_sec), t->text_dim);
-            kbit_draw_hline(c, L->pad_x, g.hdr_y + L->set_hdr_h - sc,
-                            content_r - L->pad_x, t->hairline, sc);
+            y += L->set_hdr_h;
+            prev_sec = sec;
+        }
+
+        int ry = y;
+        int rh = L->set_row_h;
+        y += rh;
+
+        if (ry + rh <= L->set_list_y || ry >= list_end) continue;
+        if (!got_first_vis) {
+            first_vis_row = row;
+            got_first_vis = true;
+        }
+
+        bool has_del = false;
+        kbit_rect_t del_rect = { 0, 0, 0, 0 };
+        if (row >= (size_t)SET_ROW_EXT_BASE && row < (size_t)SET_ROW_EXT_BASE + ext_cnt) {
+            int dx = content_r - del_w;
+            if (dx > L->pad_x + 40 * sc) {
+                has_del = true;
+                del_rect = (kbit_rect_t){ dx, ry + (rh - del_h) / 2, del_w, del_h };
+            }
         }
 
         bool editing = settings_row_is_editing(st, row, ext_cnt);
-        int row_hit_w = g.has_del ? (g.del_rect.x - 4 * sc) : (c->w - sb_reserve);
+        bool selected = (row == st->settings_sel);
+
+        bool value_selectable = !editing && (
+            (row == SET_ROW_PRIV_PROXY_URL && st->settings.privacy.proxy_url[0]) ||
+            (row == SET_ROW_PRIV_DOH_URL && st->settings.privacy.doh_url[0]) ||
+            (row >= (size_t)SET_ROW_CAT_BASE && row < (size_t)SET_ROW_EXT_BASE + ext_cnt));
+
+        int full_hit_w = has_del ? (del_rect.x - 4 * sc) : (c->w - sb_reserve);
+        if (full_hit_w < 0) full_hit_w = 0;
+        int row_hit_w = value_selectable ? (val_x - 4 * sc) : full_hit_w;
         if (row_hit_w < 0) row_hit_w = 0;
 
-        char rid[32];
-        snprintf(rid, sizeof(rid), "set_row_%zu", row);
-        bool hov = reg_region(ui, rid, rid, (kbit_rect_t){ 0, g.y, row_hit_w, g.h }, editing,
-                              hit, HIT_SETTINGS_ROW, (int)row) ||
-                   ((int)row == st->hover_settings_row);
+        bool hov = false;
+        if (!editing && !sb_drag) {
+            char rid[32];
+            snprintf(rid, sizeof(rid), "set_row_%zu", row);
+            hov = reg_region_clipped(ui, rid, rid, (kbit_rect_t){ 0, ry, row_hit_w, rh },
+                                     list_rect, false, hit, HIT_SETTINGS_ROW, (int)row);
+        }
 
         bool del_hov = false;
-        int ext_idx = -1;
-        if (g.has_del) {
-            ext_idx = (int)(row - (size_t)SET_ROW_EXT_BASE);
+        if (has_del && !sb_drag) {
+            int ext_idx = (int)(row - (size_t)SET_ROW_EXT_BASE);
             char did[32];
             snprintf(did, sizeof(did), "set_del_%d", ext_idx);
-            del_hov = reg_region(ui, did, "[x]", g.del_rect, false,
-                                 hit, HIT_SETTINGS_DEL_BTN, ext_idx) ||
-                      (st->hover_settings_del == ext_idx);
+            del_hov = reg_region_clipped(ui, did, "[x]", del_rect, list_rect,
+                                         false, hit, HIT_SETTINGS_DEL_BTN, ext_idx);
         }
 
-        bool selected = (row == st->settings_sel);
-        kbit_rect_t row_bg = { 0, g.y, c->w - sb_reserve, g.h };
+        kbit_rect_t row_bg = { 0, ry, c->w - sb_reserve, rh };
         if (selected) {
             kbit_draw_rect(c, row_bg, t->row_sel);
-            kbit_draw_vline(c, 0, g.y, g.h, t->accent, 2 * sc);
+            kbit_draw_vline(c, 0, ry, rh, t->accent, 2 * sc);
         } else if (hov) {
             kbit_draw_rect(c, row_bg, t->row_hover);
-            kbit_draw_hline(c, L->pad_x, g.y + g.h - sc, content_r - L->pad_x, t->row_sep, sc);
+            kbit_draw_hline(c, L->pad_x, ry + rh - sc, content_r - L->pad_x, t->row_sep, sc);
         } else {
-            kbit_draw_hline(c, L->pad_x, g.y + g.h - sc, content_r - L->pad_x, t->row_sep, sc);
+            kbit_draw_hline(c, L->pad_x, ry + rh - sc, content_r - L->pad_x, t->row_sep, sc);
         }
 
-        int ty = g.y + (g.h - KBIT_FONT_H * sc) / 2;
-        int val_r = g.has_del ? (g.del_rect.x - 10 * sc) : content_r;
+        int ty = ry + (rh - KBIT_FONT_H * sc) / 2;
+        int val_r = has_del ? (del_rect.x - 10 * sc) : content_r;
         int val_w = val_r - val_x;
 
         if (row == (size_t)SET_ROW_EXT_BASE + ext_cnt) {
@@ -1320,9 +1455,11 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                     snprintf(prompt, sizeof(prompt), "%s",
                              st->edit_prompt[0] ? st->edit_prompt : "Folder: ");
                 }
-                kbit_rect_t box = { L->pad_x, g.y + 3 * sc, content_r - L->pad_x, g.h - 6 * sc };
-                draw_inline_input(c, t, box, prompt, st->edit_buf,
-                                  st->edit_cursor, st->edit_anchor, NULL);
+                kbit_rect_t box = { L->pad_x, ry + 3 * sc, content_r - L->pad_x, rh - 6 * sc };
+                if (box.y >= L->set_list_y && box.y + box.h <= list_end) {
+                    place_text_input(ui, "edit_set_new_ext", box, edit_buf, edit_cap,
+                                     prompt, NULL, false, hit);
+                }
             } else {
                 const char *add_lbl = "[+ Add extension rule]";
                 kbit_draw_text_clipped(c, L->pad_x, ty, content_r - L->pad_x, add_lbl,
@@ -1356,9 +1493,12 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                                selected ? t->text_pri : t->text_sec);
 
         if (editing && val_w > 24 * sc) {
-            kbit_rect_t box = { val_x, g.y + 3 * sc, val_w, g.h - 6 * sc };
-            draw_inline_input(c, t, box, NULL, st->edit_buf,
-                              st->edit_cursor, st->edit_anchor, NULL);
+            kbit_rect_t box = { val_x, ry + 3 * sc, val_w, rh - 6 * sc };
+            if (box.y >= L->set_list_y && box.y + box.h <= list_end) {
+                char eid[32];
+                snprintf(eid, sizeof(eid), "edit_set_row_%zu", row);
+                place_text_input(ui, eid, box, edit_buf, edit_cap, NULL, NULL, false, hit);
+            }
         } else if (val_w > 0) {
             char val_buf[KDOWN_MAX_URL + 64];
             uint32_t val_col = t->text_pri;
@@ -1418,17 +1558,26 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                 val_buf[0] = '\0';
             }
 
-            kbit_draw_text_clipped(c, val_x, ty, val_w, val_buf, val_col);
+            if (value_selectable && val_buf[0]) {
+                char vid[32];
+                snprintf(vid, sizeof(vid), "set_val_%zu", row);
+                place_selectable_label(ui, vid, (kbit_rect_t){ val_x, ry, val_w, rh },
+                                       list_rect, val_buf, val_col);
+            } else {
+                kbit_draw_text_clipped(c, val_x, ty, val_w, val_buf, val_col);
+            }
         }
 
-        if (g.has_del) {
-            kbit_draw_rect(c, g.del_rect, del_hov ? t->red_bg : t->pill_bg);
-            kbit_draw_rect_outline(c, g.del_rect, del_hov ? t->red_bdr : t->pill_bdr, sc);
-            int dx = g.del_rect.x + (g.del_rect.w - kbit_font_text_width("[x]", sc)) / 2;
-            int dy = g.del_rect.y + (g.del_rect.h - KBIT_FONT_H * sc) / 2;
+        if (has_del) {
+            kbit_draw_rect(c, del_rect, del_hov ? t->red_bg : t->pill_bg);
+            kbit_draw_rect_outline(c, del_rect, del_hov ? t->red_bdr : t->pill_bdr, sc);
+            int dx = del_rect.x + (del_rect.w - kbit_font_text_width("[x]", sc)) / 2;
+            int dy = del_rect.y + (del_rect.h - KBIT_FONT_H * sc) / 2;
             kbit_draw_text(c, dx, dy, "[x]", del_hov ? t->red : t->text_dim);
         }
     }
+
+    kbit_canvas_unclip(c, prev_clip);
 
     if (!drew_new_ext_row &&
         (st->edit_target == EDIT_SET_NEW_EXT || st->edit_target == EDIT_SET_NEW_EXT_DIR) &&
@@ -1446,16 +1595,23 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                      st->new_ext_pending[0] ? st->new_ext_pending : "ext");
         }
         kbit_rect_t box = { L->pad_x, by + 3 * sc, c->w - 2 * L->pad_x, L->set_row_h - 6 * sc };
-        draw_inline_input(c, t, box, prompt, st->edit_buf,
-                          st->edit_cursor, st->edit_anchor, NULL);
+        place_text_input(ui, "edit_set_new_ext", box, edit_buf, edit_cap,
+                         prompt, NULL, false, hit);
     }
 
-    int vis = ui_visible_rows(L->bot_y + L->bot_h, sc, MODE_SETTINGS);
-    if (vis < 1) vis = 1;
-    draw_list_scrollbar(c, t, L->set_list_y, L->set_list_h, total, (size_t)vis, start);
+    if (has_sb) {
+        uint32_t thm = sb_drag ? t->text_sec : (sb_hov ? t->text_dim : t->scroll_thm);
+        kbit_draw_scrollbar(c, sb_draw, total_h, view_h, scroll_px, t->scroll_trk, thm);
+    }
+
+    *set_scroll_px = scroll_px;
+    st->settings_scroll = (scroll_px == 0) ? 0 : first_vis_row;
 }
 
-void ui_draw(kbit_ui_t *ui, const kdown_state_t *st, kdown_hit_t *out_clicked) {
+static void ui_draw_impl(kbit_ui_t *ui, kdown_state_t *st, char *edit_buf,
+                         size_t edit_cap, int *dl_scroll_px,
+                         int *cand_scroll_px, int *set_scroll_px,
+                         kdown_hit_t *out_clicked) {
     if (out_clicked) {
         out_clicked->kind = HIT_NONE;
         out_clicked->index = -1;
@@ -1472,23 +1628,39 @@ void ui_draw(kbit_ui_t *ui, const kdown_state_t *st, kdown_hit_t *out_clicked) {
     render_top_bar(ui, &L, st, out_clicked);
 
     switch (st->mode) {
-        case MODE_DOWNLOADS: render_downloads(ui, &L, st, out_clicked); break;
-        case MODE_PROBING:   render_probing(ui, &L, st, out_clicked);   break;
-        case MODE_PICKER:    render_picker(ui, &L, st, out_clicked);    break;
-        case MODE_SETTINGS:  render_settings(ui, &L, st, out_clicked);  break;
+        case MODE_DOWNLOADS:
+            render_downloads(ui, &L, st, dl_scroll_px, out_clicked);
+            break;
+        case MODE_PROBING:
+            render_probing(ui, &L, st, out_clicked);
+            break;
+        case MODE_PICKER:
+            render_picker(ui, &L, st, edit_buf, edit_cap, cand_scroll_px, out_clicked);
+            break;
+        case MODE_SETTINGS:
+            render_settings(ui, &L, st, edit_buf, edit_cap, set_scroll_px, out_clicked);
+            break;
     }
 
     render_bot_bar(ui, &L, st);
 }
 
+void ui_draw(kbit_ui_t *ui, kdown_state_t *st, kdown_hit_t *out_clicked) {
+    if (!ui || !st) return;
+    ui_draw_impl(ui, st, st->edit_buf, sizeof(st->edit_buf),
+                 &st->dl_scroll_px, &st->cand_scroll_px,
+                 &st->settings_scroll_px, out_clicked);
+}
+
 void ui_render(uint32_t *px, int w, int h, int stride_px, int scale,
                const kdown_state_t *st) {
     if (!px || w <= 0 || h <= 0 || stride_px < w || !st) return;
+    kdown_state_t copy = *st;
     kbit_ui_t ui;
     kbit_ui_init(&ui);
     kbit_canvas_t c = kbit_canvas_make(px, w, h, stride_px, scale);
     kbit_ui_begin(&ui, c, 0);
-    ui_draw(&ui, st, NULL);
+    ui_draw(&ui, &copy, NULL);
     kbit_ui_end(&ui);
 }
 
@@ -1497,12 +1669,13 @@ kdown_hit_t ui_hit_test(int w, int h, int scale, const kdown_state_t *st,
     kdown_hit_t hit = { .kind = HIT_NONE, .index = -1 };
     if (w <= 0 || h <= 0 || !st || x < 0 || y < 0 || x >= w || y >= h) return hit;
 
+    kdown_state_t copy = *st;
     kbit_ui_t ui;
     kbit_ui_init(&ui);
     kbit_ui_mouse_button(&ui, x, y, KBIT_BTN_LEFT, true);
     kbit_canvas_t c = kbit_canvas_make(NULL, w, h, w, scale);
     kbit_ui_begin(&ui, c, 0);
-    ui_draw(&ui, st, &hit);
+    ui_draw(&ui, &copy, &hit);
     kbit_ui_end(&ui);
     return hit;
 }
