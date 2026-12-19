@@ -1829,10 +1829,18 @@ static void test_picker_upgrade_formats_opts_and_snapshots(void) {
     st.dl_opts.sub_mode = SUB_EMBED;
     st.dl_opts.embed_metadata = true;
     st.dl_opts.embed_thumbnail = true;
-    st.picker_opts_open = true;
 
     c4k.selected = true;
+    c4k.sub_known = true;
+    c4k.thumb_known = true;
+    c4k.has_thumbnail = true;
+    assert(ytdlp_candidate_add_sub_lang(&c4k, "en", false));
+    assert(ytdlp_candidate_add_sub_lang(&c4k, "id", false));
+    assert(ytdlp_candidate_add_sub_lang(&c4k, "ja", true));
     c1440.selected = false;
+    c1440.sub_known = true;
+    c1440.thumb_known = true;
+    c1440.has_thumbnail = true;
     snprintf(c4k.dest_dir, sizeof(c4k.dest_dir), "/home/user/Videos");
     snprintf(c1440.dest_dir, sizeof(c1440.dest_dir), "/home/user/Videos");
     kdown_state_add_candidate(&st, &c4k);
@@ -1850,42 +1858,87 @@ static void test_picker_upgrade_formats_opts_and_snapshots(void) {
         kbit_test_t t;
         assert(kbit_test_init(&t, sizes[s].w, sizes[s].h, sizes[s].sc));
 
-        /* Video mode, options open & closed */
+        /* Video mode with subs */
         st.quality = QUAL_1080P;
-        st.picker_opts_open = true;
+        st.dl_opts.video_fmt = VID_FMT_MP4;
+        st.has_ffmpeg = true;
+        st.cands[0].selected = true;
+        st.cands[1].selected = false;
+        st.edit_target = EDIT_NONE;
         kbit_test_frame(&t, draw_for_kbit_test, &ctx);
         assert_no_lint_issues(&t.ui);
         assert(kbit_test_find(&t, "vfmt_pill_1") != NULL);
         assert(kbit_test_find(&t, "sub_pill_2") != NULL);
+        assert(kbit_test_find(&t, "btn_sub_lang") != NULL);
         assert(kbit_test_find(&t, "btn_meta_toggle") != NULL);
         assert(kbit_test_find(&t, "btn_thumb_toggle") != NULL);
         assert(kbit_test_find(&t, "btn_select_all") != NULL);
+        assert(kbit_test_find(&t, "picker_preview_lbl") != NULL);
 
-        st.picker_opts_open = false;
+        /* Video mode NO subs (candidate 1 only) -> no dead subtitle controls! */
+        st.cands[0].selected = false;
+        st.cands[1].selected = true;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        assert(kbit_test_find(&t, "sub_pill_0") == NULL);
+        assert(kbit_test_find(&t, "btn_sub_lang") == NULL);
+
+        /* Multi-select partial subs (1/2) */
+        st.cands[0].selected = true;
+        st.cands[1].selected = true;
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        assert(kbit_test_find(&t, "sub_pill_0") != NULL);
+
+        /* WebM container disables Thumb */
+        st.cands[0].selected = true;
+        st.cands[1].selected = false;
+        st.dl_opts.video_fmt = VID_FMT_WEBM;
         kbit_test_frame(&t, draw_for_kbit_test, &ctx);
         assert_no_lint_issues(&t.ui);
 
-        /* Audio mode, options open & closed */
+        /* Audio mode -> NO subtitle controls */
         st.quality = QUAL_AUDIO;
         st.dl_opts.audio_fmt = AUD_FMT_MP3;
-        st.picker_opts_open = true;
         kbit_test_frame(&t, draw_for_kbit_test, &ctx);
         assert_no_lint_issues(&t.ui);
         assert(kbit_test_find(&t, "afmt_pill_1") != NULL);
         assert(kbit_test_find(&t, "vfmt_pill_0") == NULL);
+        assert(kbit_test_find(&t, "sub_pill_0") == NULL);
+        assert(kbit_test_find(&t, "btn_sub_lang") == NULL);
 
-        st.picker_opts_open = false;
+        /* Missing ffmpeg -> Audio mode wraps cleanly */
+        st.has_ffmpeg = false;
         kbit_test_frame(&t, draw_for_kbit_test, &ctx);
         assert_no_lint_issues(&t.ui);
+
+        /* Inline Rename & Folder edits */
+        st.has_ffmpeg = true;
+        st.quality = QUAL_1080P;
+        st.dl_opts.video_fmt = VID_FMT_MP4;
+        st.edit_target = EDIT_PICKER_NAME;
+        snprintf(st.edit_buf, sizeof(st.edit_buf), "My Video");
+        snprintf(st.edit_suffix, sizeof(st.edit_suffix), ".mp4");
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        st.edit_target = EDIT_PICKER_DIR;
+        snprintf(st.edit_buf, sizeof(st.edit_buf), "/home/user/Videos");
+        st.edit_suffix[0] = '\0';
+        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&t.ui);
+        st.edit_target = EDIT_NONE;
 
         kbit_test_free(&t);
     }
 
-    /* Interactive click checks on new controls */
+    /* Interactive click checks on redesigned controls */
     kbit_test_t t;
     assert(kbit_test_init(&t, 960, 640, 1));
+    st.has_ffmpeg = true;
     st.quality = QUAL_1080P;
-    st.picker_opts_open = true;
+    st.dl_opts.video_fmt = VID_FMT_MP4;
+    st.cands[0].selected = true;
+    st.cands[1].selected = false;
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
 
@@ -1894,12 +1947,12 @@ static void test_picker_upgrade_formats_opts_and_snapshots(void) {
     assert(ctx.last_hit.kind == HIT_VIDEO_FMT_PILL && ctx.last_hit.index == VID_FMT_MKV);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
-    assert(kbit_test_click(&t, "btn_opts_toggle", draw_for_kbit_test, &ctx));
-    assert(ctx.last_hit.kind == HIT_OPTIONS_TOGGLE);
-
-    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "sub_pill_1", draw_for_kbit_test, &ctx));
     assert(ctx.last_hit.kind == HIT_SUB_MODE_PILL && ctx.last_hit.index == SUB_SAVE);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_sub_lang", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_SUB_LANG_BTN);
 
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
     assert(kbit_test_click(&t, "btn_meta_toggle", draw_for_kbit_test, &ctx));
@@ -1913,36 +1966,275 @@ static void test_picker_upgrade_formats_opts_and_snapshots(void) {
     assert(kbit_test_click(&t, "btn_select_all", draw_for_kbit_test, &ctx));
     assert(ctx.last_hit.kind == HIT_SELECT_ALL_BTN);
 
+    /* Missing ffmpeg prevents clicking transcode / meta / thumb / embed-subs */
+    st.has_ffmpeg = false;
+    st.quality = QUAL_1080P;
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(!kbit_test_click(&t, "sub_pill_2", draw_for_kbit_test, &ctx));
+    assert(!kbit_test_click(&t, "btn_meta_toggle", draw_for_kbit_test, &ctx));
+    assert(!kbit_test_click(&t, "btn_thumb_toggle", draw_for_kbit_test, &ctx));
+    st.quality = QUAL_AUDIO;
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert(!kbit_test_click(&t, "afmt_pill_1", draw_for_kbit_test, &ctx));
+
     /* Optional PNG screenshot generation for visual inspection */
     const char *snap_dir = getenv("KDOWN_SNAP_DIR");
     if (snap_dir && snap_dir[0]) {
-        char path_vid[KDOWN_MAX_PATH];
+        kbit_test_t ts;
+        assert(kbit_test_init(&ts, 780, 500, 1));
+        char path_subs[KDOWN_MAX_PATH];
+        char path_nosubs[KDOWN_MAX_PATH];
         char path_aud[KDOWN_MAX_PATH];
-        snprintf(path_vid, sizeof(path_vid), "%s/picker-video-options.png", snap_dir);
-        snprintf(path_aud, sizeof(path_aud), "%s/picker-audio-options.png", snap_dir);
+        snprintf(path_subs, sizeof(path_subs), "%s/picker-video-subs.png", snap_dir);
+        snprintf(path_nosubs, sizeof(path_nosubs), "%s/picker-video-nosubs.png", snap_dir);
+        snprintf(path_aud, sizeof(path_aud), "%s/picker-audio-mp3.png", snap_dir);
 
+        st.has_ffmpeg = true;
         st.quality = QUAL_1080P;
         st.dl_opts.video_fmt = VID_FMT_MP4;
         st.dl_opts.sub_mode = SUB_EMBED;
+        snprintf(st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang), "en");
         st.dl_opts.embed_metadata = true;
         st.dl_opts.embed_thumbnail = true;
-        st.picker_opts_open = true;
-        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
-        assert_no_lint_issues(&t.ui);
-        assert(kbit_png_write(path_vid, t.px, t.w, t.h, t.w));
+        st.cands[0].selected = true;
+        st.cands[1].selected = false;
+        st.cand_sel = 0;
+        kbit_test_frame(&ts, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&ts.ui);
+        assert(kbit_png_write(path_subs, ts.px, ts.w, ts.h, ts.w));
+
+        st.cands[0].selected = false;
+        st.cands[1].selected = true;
+        st.cand_sel = 1;
+        kbit_test_frame(&ts, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&ts.ui);
+        assert(kbit_png_write(path_nosubs, ts.px, ts.w, ts.h, ts.w));
 
         st.quality = QUAL_AUDIO;
         st.dl_opts.audio_fmt = AUD_FMT_MP3;
-        st.dl_opts.sub_mode = SUB_OFF;
         st.dl_opts.embed_metadata = true;
         st.dl_opts.embed_thumbnail = true;
-        st.picker_opts_open = true;
-        kbit_test_frame(&t, draw_for_kbit_test, &ctx);
-        assert_no_lint_issues(&t.ui);
-        assert(kbit_png_write(path_aud, t.px, t.w, t.h, t.w));
+        st.cands[0].selected = true;
+        st.cands[1].selected = false;
+        st.cand_sel = 0;
+        snprintf(st.cands[0].dest_dir, sizeof(st.cands[0].dest_dir), "/home/user/Music");
+        kbit_test_frame(&ts, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&ts.ui);
+        assert(kbit_png_write(path_aud, ts.px, ts.w, ts.h, ts.w));
+        kbit_test_free(&ts);
     }
 
     kbit_test_free(&t);
+    kdown_state_free(&st);
+}
+
+static void test_subtitles_probe_compat_and_huge_json(void) {
+    /* 1. 14-field probe line with full info & thumbnail vs flat playlist */
+    kdown_candidate_t full;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tFull Vid\thttps://example.com/v1\tNA\t05:00\t1920x1080\tv1\t1080\tmp4\t30\tavc1\t1048576\t18\thttps://example.com/t.jpg\tvideo",
+        "https://example.com/page", &full));
+    assert(full.sub_known);
+    assert(!ytdlp_candidate_has_subs(&full));
+    assert(full.thumb_known && full.has_thumbnail);
+
+    kdown_candidate_t nothumb;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tNo Thumb\thttps://example.com/v2\tNA\t03:00\t1280x720\tv2\t720\tmp4\t30\tavc1\tNA\t18\tNA\tvideo",
+        "https://example.com/page", &nothumb));
+    assert(nothumb.sub_known && nothumb.thumb_known && !nothumb.has_thumbnail);
+
+    kdown_candidate_t flat;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tFlat Entry\thttps://example.com/v3\tNA\t02:00\tNA\tv3\tNA\tNA\tNA\tNA\tNA\tNA\tNA\turl",
+        "https://example.com/pl", &flat));
+    assert(!flat.sub_known && !flat.thumb_known);
+
+    /* 2. Parsing manual subs, auto subs, ignoring live_chat/danmaku/empty/flag-injection */
+    assert(ytdlp_parse_subs_line(
+        "KDOWN_SUBS\t{\"live_chat\": [{\"ext\": \"json\"}], \"danmaku\": [{\"ext\": \"xml\"}], \"empty\": [], \"-bad\": [{\"ext\":\"vtt\"}], \"ja\": [{\"ext\": \"vtt\"}]}",
+        &full));
+    assert(full.has_manual_subs && !full.has_auto_subs);
+    assert(full.manual_total == 1);
+    assert(full.manual_lang_count == 1 && strcmp(full.manual_langs[0], "ja") == 0);
+
+    assert(ytdlp_parse_subs_line(
+        "KDOWN_AUTOSUBS\t{\"en-orig\": [{\"ext\": \"vtt\"}], \"live_chat\": [{\"ext\": \"json\"}], \"es\": [{\"ext\": \"vtt\"}]}",
+        &full));
+    assert(full.has_auto_subs && full.auto_total == 2);
+    assert(strcmp(full.auto_langs[0], "en-orig") == 0);
+
+    /* 3. live_chat-only video reports definitely NO subtitles */
+    kdown_candidate_t live;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tStream Replay\thttps://example.com/live\tNA\t1:00:00\t1920x1080\tlv\t1080\tmp4\t30\tavc1\tNA\t22\thttps://example.com/t.jpg\tvideo",
+        "https://example.com/live", &live));
+    assert(ytdlp_parse_subs_line("KDOWN_SUBS\t{\"live_chat\": [{\"ext\": \"json\"}]}", &live));
+    assert(ytdlp_parse_subs_line("KDOWN_AUTOSUBS\tNA", &live));
+    assert(live.sub_known && !ytdlp_candidate_has_subs(&live));
+
+    /* 4. Huge streaming JSON over a real pipe (150+ languages, > 150 KB single line) */
+    int pfd[2];
+    assert(pipe2(pfd, O_CLOEXEC) == 0);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    assert(fl >= 0 && fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        FILE *wf = fdopen(pfd[1], "w");
+        fputs("KDOWN_ITEM\tHuge Subs\thttps://example.com/huge\tNA\t10:00\t1920x1080\th1\t1080\twebm\t60\tav01\t52428800\t248\thttps://example.com/t.jpg\tvideo\n", wf);
+        fputs("KDOWN_SUBS\tNA\n", wf);
+        fputs("KDOWN_AUTOSUBS\t{", wf);
+        for (int i = 0; i < 160; i++) {
+            if (i > 0) fputs(", ", wf);
+            char code[16];
+            if (i == 120) snprintf(code, sizeof(code), "id");
+            else if (i == 135) snprintf(code, sizeof(code), "en-orig");
+            else if (i == 145) snprintf(code, sizeof(code), "ja");
+            else snprintf(code, sizeof(code), "x%03d", i);
+            fprintf(wf, "\"%s\": [{\"ext\": \"vtt\", \"url\": \"https://example.com/", code);
+            for (int k = 0; k < 25; k++) fputs("0123456789abcdef0123456789abcdef", wf);
+            fputs("\"}]", wf);
+        }
+        fputs("}\n", wf);
+        fclose(wf);
+        _exit(0);
+    }
+    close(pfd[1]);
+
+    kdown_state_t st;
+    kdown_state_init(&st);
+    ytdlp_probe_t probe;
+    ytdlp_probe_init(&probe);
+    probe.pid = pid;
+    probe.pipe_fd = pfd[0];
+    probe.active = true;
+    snprintf(st.probe_url, sizeof(st.probe_url), "https://example.com/huge");
+
+    bool finished = false;
+    for (int iter = 0; iter < 500 && !finished; iter++) {
+        (void)ytdlp_probe_poll(&probe, &st, &finished);
+        if (!finished) usleep(1000);
+    }
+    assert(finished && st.cand_count == 1);
+    const kdown_candidate_t *hc = &st.cands[0];
+    assert(hc->sub_known && hc->has_auto_subs && !hc->has_manual_subs);
+    assert(hc->auto_total == 160);
+    /* Priority eviction preserved id, en-orig, and ja even though they were at index 120..145! */
+    bool found_id = false, found_en = false, found_ja = false;
+    for (size_t i = 0; i < hc->auto_lang_count; i++) {
+        if (strcmp(hc->auto_langs[i], "id") == 0) found_id = true;
+        if (strcmp(hc->auto_langs[i], "en-orig") == 0) found_en = true;
+        if (strcmp(hc->auto_langs[i], "ja") == 0) found_ja = true;
+    }
+    assert(found_id && found_en && found_ja);
+
+    /* 5. Effective options & argv accuracy checks */
+    kdown_picker_info_t info;
+    kdown_effective_opts_t eff;
+    st.cands[0].selected = true;
+    st.dl_opts.sub_mode = SUB_EMBED;
+    st.dl_opts.embed_metadata = true;
+    st.dl_opts.embed_thumbnail = true;
+    st.dl_opts.video_fmt = VID_FMT_WEBM;
+    ytdlp_compute_picker_info(&st, QUAL_1080P, VID_FMT_WEBM, true, &info);
+    assert(info.can_subs && info.can_embed_subs && !info.can_thumb);
+    assert(strcmp(info.thumb_disabled_reason, "WebM") == 0);
+    ytdlp_resolve_effective_opts(QUAL_1080P, &st.dl_opts, &info, true, &eff);
+    assert(eff.is_webm && !eff.embed_thumbnail);
+    assert(strcmp(eff.sub_lang, "id") == 0);
+    assert(eff.write_auto && !eff.write_manual);
+
+    char sum[128];
+    kdown_dl_opts_summary_eff(QUAL_1080P, &eff, sum, sizeof(sum));
+    assert(strstr(sum, "Sub:Embed(id)") != NULL);
+    assert(strstr(sum, "Thumb") == NULL);
+
+    /* Language cycling: id -> en-orig -> ja -> ... -> all -> id */
+    snprintf(st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang), "%s", info.sub_langs[0]);
+    ytdlp_cycle_sub_lang(&info, st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang));
+    assert(strcmp(st.dl_opts.sub_lang, info.sub_langs[1]) == 0);
+    snprintf(st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang), "%s",
+             info.sub_langs[info.sub_lang_count - 1]);
+    ytdlp_cycle_sub_lang(&info, st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang));
+    assert(strcmp(st.dl_opts.sub_lang, "all") == 0);
+    ytdlp_cycle_sub_lang(&info, st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang));
+    assert(strcmp(st.dl_opts.sub_lang, info.sub_langs[0]) == 0);
+
+    /* WebM embed-subs argv uses --sub-format vtt/best, NO --convert-subs srt, NO --embed-thumbnail */
+    kdown_dl_t dl = {0};
+    dl.quality = QUAL_1080P;
+    dl.opts.video_fmt = VID_FMT_WEBM;
+    dl.opts.sub_mode = SUB_EMBED;
+    snprintf(dl.opts.sub_lang, sizeof(dl.opts.sub_lang), "ja");
+    dl.opts.embed_thumbnail = true;
+    dl.sub_known = true;
+    dl.has_auto_subs = true;
+    dl.has_manual_subs = false;
+    dl.thumb_known = true;
+    dl.has_thumbnail = true;
+    snprintf(dl.url, sizeof(dl.url), "https://example.com/huge");
+    ytdlp_argv_t cmd;
+    char err[128];
+    assert(ytdlp_build_dl_argv(&dl, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(!argv_contains(&cmd, "--write-subs"));
+    assert(argv_contains(&cmd, "--write-auto-subs"));
+    assert(argv_has_pair(&cmd, "--sub-langs", "ja"));
+    assert(argv_has_pair(&cmd, "--sub-format", "vtt/best"));
+    assert(argv_contains(&cmd, "--embed-subs"));
+    assert(!argv_contains(&cmd, "--convert-subs"));
+    assert(!argv_contains(&cmd, "--embed-thumbnail"));
+
+    /* "all" expands safely to all,-live_chat,-danmaku */
+    snprintf(dl.opts.sub_lang, sizeof(dl.opts.sub_lang), "all");
+    assert(ytdlp_build_dl_argv(&dl, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(argv_has_pair(&cmd, "--sub-langs", "all,-live_chat,-danmaku"));
+
+    /* No subs -> ZERO sub flags in argv even if caller left sub_mode != SUB_OFF */
+    dl.has_auto_subs = false;
+    dl.has_manual_subs = false;
+    assert(ytdlp_build_dl_argv(&dl, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(!argv_contains(&cmd, "--write-subs"));
+    assert(!argv_contains(&cmd, "--write-auto-subs"));
+    assert(!argv_contains(&cmd, "--embed-subs"));
+    assert(!argv_contains(&cmd, "--sub-langs"));
+
+    /* Audio mode -> ZERO sub flags even if video has subs */
+    dl.quality = QUAL_AUDIO;
+    dl.has_manual_subs = true;
+    dl.opts.sub_mode = SUB_EMBED;
+    dl.opts.audio_fmt = AUD_FMT_MP3;
+    assert(ytdlp_build_dl_argv(&dl, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(!argv_contains(&cmd, "--write-subs"));
+    assert(!argv_contains(&cmd, "--embed-subs"));
+    assert(!argv_contains(&cmd, "--sub-langs"));
+
+    /* No thumbnail -> ZERO --embed-thumbnail */
+    dl.quality = QUAL_1080P;
+    dl.opts.video_fmt = VID_FMT_MP4;
+    dl.thumb_known = true;
+    dl.has_thumbnail = false;
+    dl.opts.embed_thumbnail = true;
+    assert(ytdlp_build_dl_argv(&dl, true, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(!argv_contains(&cmd, "--embed-thumbnail"));
+
+    /* Candidate lang fallback when requested lang missing on candidate */
+    char resolved[KDOWN_MAX_SUB_LANG_LEN];
+    ytdlp_candidate_resolve_sub_lang(&full, "fr", resolved, sizeof(resolved));
+    assert(strcmp(resolved, "ja") == 0);
+    ytdlp_candidate_resolve_sub_lang(&full, "es", resolved, sizeof(resolved));
+    assert(strcmp(resolved, "es") == 0);
+    ytdlp_candidate_resolve_sub_lang(&full, "all", resolved, sizeof(resolved));
+    assert(strcmp(resolved, "all") == 0);
+
     kdown_state_free(&st);
 }
 
@@ -1957,6 +2249,7 @@ int main(void) {
     RUN_TEST(test_ytdlp_parsers);
     RUN_TEST(test_quality_filtering_and_video_rename_suffix);
     RUN_TEST(test_picker_upgrade_formats_opts_and_snapshots);
+    RUN_TEST(test_subtitles_probe_compat_and_huge_json);
     RUN_TEST(test_state_management);
     RUN_TEST(test_native_messaging_and_ipc);
     RUN_TEST(test_ipc_socket_split_writes);

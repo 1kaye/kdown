@@ -20,6 +20,8 @@
 #define KDOWN_MAX_EXT_RULES    64
 #define KDOWN_MAX_EXT          32
 #define KDOWN_MAX_RULE_LABEL   64
+#define KDOWN_MAX_SUB_LANGS    16
+#define KDOWN_MAX_SUB_LANG_LEN 24
 
 typedef enum {
     MODE_DOWNLOADS = 0,
@@ -72,6 +74,7 @@ typedef struct {
     kdown_video_fmt_t video_fmt;
     kdown_audio_fmt_t audio_fmt;
     kdown_sub_mode_t  sub_mode;
+    char              sub_lang[KDOWN_MAX_SUB_LANG_LEN]; /* "" = auto-pick best, "all", or lang key */
     bool              embed_metadata;
     bool              embed_thumbnail;
 } kdown_dl_opts_t;
@@ -171,6 +174,17 @@ typedef struct {
     char codec[24];          /* normalized video codec label (e.g. "AV1", "VP9", "H.264") */
     uint64_t filesize_bytes; /* exact or approximate size in bytes (0 = unknown) */
     char size_str[24];       /* human-readable size (e.g. "142.3 MiB") */
+    bool sub_known;          /* true if full metadata was probed (vs legacy/flat playlist) */
+    bool has_manual_subs;    /* true if non-ignored manual subtitles exist */
+    bool has_auto_subs;      /* true if non-ignored auto-captions exist */
+    char manual_langs[KDOWN_MAX_SUB_LANGS][KDOWN_MAX_SUB_LANG_LEN];
+    size_t manual_lang_count;
+    size_t manual_total;
+    char auto_langs[KDOWN_MAX_SUB_LANGS][KDOWN_MAX_SUB_LANG_LEN];
+    size_t auto_lang_count;
+    size_t auto_total;
+    bool thumb_known;        /* true if thumbnail presence was probed */
+    bool has_thumbnail;      /* true if thumbnail URL exists */
     kdown_cand_source_t source;
     kdown_dl_kind_t kind;
     bool selected;
@@ -190,6 +204,12 @@ typedef struct {
     char rule_label[KDOWN_MAX_RULE_LABEL];
     kdown_quality_t quality;
     kdown_dl_opts_t opts;
+    bool sub_known;
+    bool has_manual_subs;
+    bool has_auto_subs;
+    bool thumb_known;
+    bool has_thumbnail;
+    char probed_ext[KDOWN_MAX_EXT];
     float percent;
     char speed_str[KDOWN_MAX_STR];
     char eta_str[KDOWN_MAX_STR];
@@ -260,6 +280,51 @@ typedef struct {
     bool file_dialog;
 } kdown_state_t;
 
+typedef struct {
+    int    max_height;
+    bool   audio_only;
+    size_t selected_count;
+    size_t total_count;
+
+    bool   sub_known;
+    bool   any_subs;
+    bool   any_manual_subs;
+    bool   any_auto_subs;
+    size_t subs_cand_count;
+    char   sub_langs[KDOWN_MAX_SUB_LANGS][KDOWN_MAX_SUB_LANG_LEN];
+    bool   sub_lang_is_auto[KDOWN_MAX_SUB_LANGS];
+    size_t sub_lang_count;
+    size_t sub_lang_total;
+
+    bool   thumb_known;
+    bool   any_thumbnail;
+    size_t thumb_cand_count;
+    bool   all_webm;
+
+    bool   can_subs;
+    bool   can_embed_subs;
+    bool   can_meta;
+    bool   can_thumb;
+    bool   can_audio_transcode;
+    const char *sub_disabled_reason;
+    const char *meta_disabled_reason;
+    const char *thumb_disabled_reason;
+} kdown_picker_info_t;
+
+typedef struct {
+    kdown_video_fmt_t video_fmt;
+    kdown_audio_fmt_t audio_fmt;
+    kdown_sub_mode_t  sub_mode;
+    char              sub_lang[KDOWN_MAX_SUB_LANG_LEN];       /* yt-dlp --sub-langs arg */
+    char              sub_lang_label[KDOWN_MAX_SUB_LANG_LEN]; /* UI display label */
+    bool              sub_lang_is_auto;
+    bool              write_manual;
+    bool              write_auto;
+    bool              embed_metadata;
+    bool              embed_thumbnail;
+    bool              is_webm;
+} kdown_effective_opts_t;
+
 /* Pure UI hit-testing contract between src/ui.c and src/main.c */
 typedef enum {
     HIT_NONE = 0,
@@ -272,6 +337,7 @@ typedef enum {
     HIT_AUDIO_FMT_PILL,
     HIT_OPTIONS_TOGGLE,
     HIT_SUB_MODE_PILL,
+    HIT_SUB_LANG_BTN,
     HIT_META_TOGGLE,
     HIT_THUMB_TOGGLE,
     HIT_SELECT_ALL_BTN,
@@ -302,6 +368,8 @@ const char *kdown_audio_fmt_ext(kdown_audio_fmt_t f);
 const char *kdown_sub_mode_label(kdown_sub_mode_t m);
 void kdown_dl_opts_default(kdown_dl_opts_t *opts);
 int kdown_dl_opts_active_count(const kdown_dl_opts_t *opts);
+void kdown_dl_opts_summary_eff(kdown_quality_t q, const kdown_effective_opts_t *eff,
+                               char *out, size_t cap);
 void kdown_dl_opts_summary(kdown_quality_t q, const kdown_dl_opts_t *opts,
                            char *out, size_t cap);
 const char *kdown_dl_status_label(kdown_dl_status_t st);

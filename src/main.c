@@ -438,7 +438,12 @@ static void begin_filename_edit(kdown_app_t *app) {
         /* Derive the real media container extension when known; otherwise leave empty
          * (no fake ".ext" suffix pill). yt-dlp still appends ".%(ext)s" on download. */
         clamp_picker_quality(st);
-        ytdlp_candidate_rename_suffix_ex(cand, st->quality, &st->dl_opts, ext, sizeof(ext));
+        kdown_dl_opts_t eff_opts = st->dl_opts;
+        if (!app->has_ffmpeg) {
+            eff_opts.video_fmt = VID_FMT_AUTO;
+            eff_opts.audio_fmt = AUD_FMT_ORIG;
+        }
+        ytdlp_candidate_rename_suffix_ex(cand, st->quality, &eff_opts, ext, sizeof(ext));
         if (ext[0]) {
             size_t clen = strlen(cur);
             size_t elen = strlen(ext);
@@ -663,9 +668,19 @@ static void start_selected_downloads(kdown_app_t *app) {
     int added = 0;
     clamp_picker_quality(st);
 
-    if (sel_cnt == 0) {
-        size_t idx = st->cand_sel < st->cand_count ? st->cand_sel : 0;
-        const kdown_candidate_t *c = &st->cands[idx];
+    kdown_picker_info_t pinfo;
+    kdown_effective_opts_t peff;
+    ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt, app->has_ffmpeg, &pinfo);
+    ytdlp_resolve_effective_opts(st->quality, &st->dl_opts, &pinfo, app->has_ffmpeg, &peff);
+
+    for (size_t i = 0; i < st->cand_count; i++) {
+        if (sel_cnt == 0) {
+            size_t focus = st->cand_sel < st->cand_count ? st->cand_sel : 0;
+            if (i != focus) continue;
+        } else if (!st->cands[i].selected) {
+            continue;
+        }
+        const kdown_candidate_t *c = &st->cands[i];
         const char *dest = st->picker_dest_override[0] ? st->picker_dest_override : c->dest_dir;
         if (c->kind == DL_KIND_FILE) {
             if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) added++;
@@ -675,24 +690,39 @@ static void start_selected_downloads(kdown_app_t *app) {
                 if (c->filename[0]) {
                     snprintf(dl->filename, sizeof(dl->filename), "%s", c->filename);
                 }
-                added++;
-            }
-        }
-    } else {
-        for (size_t i = 0; i < st->cand_count; i++) {
-            if (!st->cands[i].selected) continue;
-            const kdown_candidate_t *c = &st->cands[i];
-            const char *dest = st->picker_dest_override[0] ? st->picker_dest_override : c->dest_dir;
-            if (c->kind == DL_KIND_FILE) {
-                if (kdown_state_add_file_download(st, c->url, c->filename, dest, c->rule_label)) added++;
-            } else {
-                kdown_dl_t *dl = kdown_state_add_download(st, c->url, c->title, dest, st->quality);
-                if (dl) {
-                    if (c->filename[0]) {
-                        snprintf(dl->filename, sizeof(dl->filename), "%s", c->filename);
+                dl->sub_known = c->sub_known;
+                dl->has_manual_subs = c->has_manual_subs;
+                dl->has_auto_subs = c->has_auto_subs;
+                dl->thumb_known = c->thumb_known;
+                dl->has_thumbnail = c->has_thumbnail;
+                snprintf(dl->probed_ext, sizeof(dl->probed_ext), "%s", c->ext);
+
+                /* Normalize per-candidate effective download options */
+                dl->opts.video_fmt = peff.video_fmt;
+                dl->opts.audio_fmt = peff.audio_fmt;
+                if (st->quality == QUAL_AUDIO ||
+                    (c->sub_known && !ytdlp_candidate_has_subs(c))) {
+                    dl->opts.sub_mode = SUB_OFF;
+                    dl->opts.sub_lang[0] = '\0';
+                } else {
+                    dl->opts.sub_mode = peff.sub_mode;
+                    if (dl->opts.sub_mode != SUB_OFF) {
+                        ytdlp_candidate_resolve_sub_lang(c, st->dl_opts.sub_lang,
+                                                         dl->opts.sub_lang,
+                                                         sizeof(dl->opts.sub_lang));
+                    } else {
+                        dl->opts.sub_lang[0] = '\0';
                     }
-                    added++;
                 }
+                dl->opts.embed_metadata = peff.embed_metadata;
+                bool cand_webm = (st->quality != QUAL_AUDIO &&
+                                  ((app->has_ffmpeg && dl->opts.video_fmt == VID_FMT_WEBM) ||
+                                   (dl->opts.video_fmt == VID_FMT_AUTO && c->ext[0] &&
+                                    strcasecmp(c->ext, "webm") == 0)));
+                bool cand_thumb_ok = app->has_ffmpeg && !cand_webm &&
+                                     (!c->thumb_known || c->has_thumbnail);
+                dl->opts.embed_thumbnail = peff.embed_thumbnail && cand_thumb_ok;
+                added++;
             }
         }
     }
@@ -717,8 +747,8 @@ static void start_selected_downloads(kdown_app_t *app) {
         if (was_file) {
             snprintf(msg, sizeof(msg), "Queued %d file download%s", added, added == 1 ? "" : "s");
         } else {
-            char sum[96];
-            kdown_dl_opts_summary(st->quality, &st->dl_opts, sum, sizeof(sum));
+            char sum[128];
+            kdown_dl_opts_summary_eff(st->quality, &peff, sum, sizeof(sum));
             snprintf(msg, sizeof(msg), "Queued %d download%s (%s)",
                      added, added == 1 ? "" : "s", sum);
         }
@@ -835,13 +865,15 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             }
             break;
         case HIT_VIDEO_FMT_PILL:
-            if (hit.index >= 0 && hit.index < VID_FMT_COUNT) {
+            if (hit.index >= 0 && hit.index < VID_FMT_COUNT &&
+                (hit.index == VID_FMT_AUTO || app->has_ffmpeg)) {
                 st->dl_opts.video_fmt = (kdown_video_fmt_t)hit.index;
                 mark_dirty(app);
             }
             break;
         case HIT_AUDIO_FMT_PILL:
-            if (hit.index >= 0 && hit.index < AUD_FMT_COUNT) {
+            if (hit.index >= 0 && hit.index < AUD_FMT_COUNT &&
+                (hit.index == AUD_FMT_ORIG || app->has_ffmpeg)) {
                 st->dl_opts.audio_fmt = (kdown_audio_fmt_t)hit.index;
                 mark_dirty(app);
             }
@@ -850,20 +882,44 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             st->picker_opts_open = !st->picker_opts_open;
             mark_dirty(app);
             break;
-        case HIT_SUB_MODE_PILL:
-            if (hit.index >= 0 && hit.index < SUB_COUNT) {
+        case HIT_SUB_MODE_PILL: {
+            kdown_picker_info_t pinfo;
+            ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
+                                      app->has_ffmpeg, &pinfo);
+            if (pinfo.can_subs && hit.index >= 0 && hit.index < SUB_COUNT &&
+                !(hit.index == SUB_EMBED && !pinfo.can_embed_subs)) {
                 st->dl_opts.sub_mode = (kdown_sub_mode_t)hit.index;
                 mark_dirty(app);
             }
             break;
+        }
+        case HIT_SUB_LANG_BTN: {
+            kdown_picker_info_t pinfo;
+            ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
+                                      app->has_ffmpeg, &pinfo);
+            if (pinfo.can_subs && pinfo.sub_lang_count > 1) {
+                ytdlp_cycle_sub_lang(&pinfo, st->dl_opts.sub_lang,
+                                     sizeof(st->dl_opts.sub_lang));
+                mark_dirty(app);
+            }
+            break;
+        }
         case HIT_META_TOGGLE:
-            st->dl_opts.embed_metadata = !st->dl_opts.embed_metadata;
-            mark_dirty(app);
+            if (app->has_ffmpeg) {
+                st->dl_opts.embed_metadata = !st->dl_opts.embed_metadata;
+                mark_dirty(app);
+            }
             break;
-        case HIT_THUMB_TOGGLE:
-            st->dl_opts.embed_thumbnail = !st->dl_opts.embed_thumbnail;
-            mark_dirty(app);
+        case HIT_THUMB_TOGGLE: {
+            kdown_picker_info_t pinfo;
+            ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
+                                      app->has_ffmpeg, &pinfo);
+            if (pinfo.can_thumb) {
+                st->dl_opts.embed_thumbnail = !st->dl_opts.embed_thumbnail;
+                mark_dirty(app);
+            }
             break;
+        }
         case HIT_SELECT_ALL_BTN: {
             bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
             for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
@@ -1122,7 +1178,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 if (st->cand_count > 0 && st->cand_sel + 1 < st->cand_count) {
                     st->cand_sel++;
                     clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
-                                    &st->cand_scroll_px, 44 * app->ui_scale, vis);
+                                    &st->cand_scroll_px, 46 * app->ui_scale, vis);
                     mark_dirty(app);
                 }
                 return;
@@ -1131,7 +1187,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 if (st->cand_sel > 0) {
                     st->cand_sel--;
                     clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
-                                    &st->cand_scroll_px, 44 * app->ui_scale, vis);
+                                    &st->cand_scroll_px, 46 * app->ui_scale, vis);
                     mark_dirty(app);
                 }
                 return;
@@ -1164,6 +1220,10 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 return;
             }
             if (sym == XKB_KEY_f || sym == XKB_KEY_F) {
+                if (!app->has_ffmpeg) {
+                    set_status(app, "Format conversion requires ffmpeg", 2500);
+                    return;
+                }
                 if (st->quality == QUAL_AUDIO) {
                     st->dl_opts.audio_fmt =
                         (kdown_audio_fmt_t)((st->dl_opts.audio_fmt + 1) % AUD_FMT_COUNT);
@@ -1174,23 +1234,52 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_o || sym == XKB_KEY_O) {
-                st->picker_opts_open = !st->picker_opts_open;
+            if (sym == XKB_KEY_c || sym == XKB_KEY_C) {
+                kdown_picker_info_t pinfo;
+                ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
+                                          app->has_ffmpeg, &pinfo);
+                if (!pinfo.can_subs) {
+                    set_status(app, pinfo.sub_disabled_reason
+                                    ? pinfo.sub_disabled_reason
+                                    : "Subtitles unavailable", 2000);
+                    return;
+                }
+                kdown_sub_mode_t next = (kdown_sub_mode_t)((st->dl_opts.sub_mode + 1) % SUB_COUNT);
+                if (next == SUB_EMBED && !pinfo.can_embed_subs) next = SUB_OFF;
+                st->dl_opts.sub_mode = next;
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_c || sym == XKB_KEY_C) {
-                st->dl_opts.sub_mode =
-                    (kdown_sub_mode_t)((st->dl_opts.sub_mode + 1) % SUB_COUNT);
-                mark_dirty(app);
+            if (sym == XKB_KEY_g || sym == XKB_KEY_G) {
+                kdown_picker_info_t pinfo;
+                ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
+                                          app->has_ffmpeg, &pinfo);
+                if (pinfo.can_subs && pinfo.sub_lang_count > 1) {
+                    ytdlp_cycle_sub_lang(&pinfo, st->dl_opts.sub_lang,
+                                         sizeof(st->dl_opts.sub_lang));
+                    mark_dirty(app);
+                }
                 return;
             }
             if (sym == XKB_KEY_m || sym == XKB_KEY_M) {
+                if (!app->has_ffmpeg) {
+                    set_status(app, "Metadata embedding requires ffmpeg", 2500);
+                    return;
+                }
                 st->dl_opts.embed_metadata = !st->dl_opts.embed_metadata;
                 mark_dirty(app);
                 return;
             }
             if (sym == XKB_KEY_t || sym == XKB_KEY_T) {
+                kdown_picker_info_t pinfo;
+                ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
+                                          app->has_ffmpeg, &pinfo);
+                if (!pinfo.can_thumb) {
+                    set_status(app, pinfo.thumb_disabled_reason
+                                    ? pinfo.thumb_disabled_reason
+                                    : "Thumbnail embedding unavailable", 2500);
+                    return;
+                }
                 st->dl_opts.embed_thumbnail = !st->dl_opts.embed_thumbnail;
                 mark_dirty(app);
                 return;
@@ -1317,7 +1406,7 @@ static void on_resize(void *user, int pw, int ph, int scale_120, int ui_scale) {
                     &app->st.dl_scroll_px, 58 * app->ui_scale,
                     ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS));
     clamp_scroll_px(app->st.cand_count, app->st.cand_sel, &app->st.cand_scroll,
-                    &app->st.cand_scroll_px, 44 * app->ui_scale,
+                    &app->st.cand_scroll_px, 46 * app->ui_scale,
                     ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER));
     clamp_scroll(kdown_settings_row_count(&app->st), app->st.settings_sel,
                  &app->st.settings_scroll,

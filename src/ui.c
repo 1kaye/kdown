@@ -12,12 +12,12 @@
 #define BOT_BAR_H       24
 #define PAD_X           14
 #define DL_ROW_H        58
-#define PICKER_HDR_H    42
-#define PICKER_FMT_H    32
-#define PICKER_OPTS_H   34
-#define PICKER_DIR_H    30
+#define PICKER_HDR_H    30
+#define PICKER_FILE_HDR_H 40
+#define PICKER_OUT_ROW_H 28
+#define PICKER_OUT_PAD_Y 7
 #define PICKER_ACT_H    40
-#define CAND_ROW_H      44
+#define CAND_ROW_H      46
 #define FILE_ROW_H      36
 #define SETTINGS_TOP_H  34
 #define SET_HDR_H       24
@@ -57,31 +57,45 @@ typedef struct {
     /* MODE_PICKER */
     int pick_hdr_y;
     int pick_hdr_h;
+    int cand_list_y;
+    int cand_list_h;
+    int cand_row_h;
+    int pick_out_y;
+    int pick_out_h;
+    int pick_q_row_y;
+    int pick_fmt_row_y;
+    bool pick_fmt_wrapped;
+    int pick_fmt_sep_x;
+    int pick_fmt_lbl_x;
+    int pick_opts_row_y;
+    int pick_dir_row_y;
+    int pick_lbl_w;
     kbit_rect_t qual_pills[QUAL_COUNT];
-    int pick_fmt_y;
-    int pick_fmt_h;
     kbit_rect_t vfmt_pills[VID_FMT_COUNT];
     kbit_rect_t afmt_pills[AUD_FMT_COUNT];
-    kbit_rect_t opts_toggle_btn;
-    int pick_opts_y;
-    int pick_opts_h;
     kbit_rect_t sub_pills[SUB_COUNT];
+    kbit_rect_t sub_lang_btn;
     kbit_rect_t meta_toggle_btn;
     kbit_rect_t thumb_toggle_btn;
-    int pick_dir_y;
-    int pick_dir_h;
     kbit_rect_t select_all_btn;
     kbit_rect_t picker_name_btn;
     kbit_rect_t file_name_box;
     kbit_rect_t picker_dir_btn;
     kbit_rect_t file_dir_box;
-    int cand_list_y;
-    int cand_list_h;
-    int cand_row_h;
     int pick_act_y;
     int pick_act_h;
     kbit_rect_t dl_btn;
     kbit_rect_t cancel_btn;
+    kdown_picker_info_t pinfo;
+    kdown_effective_opts_t peff;
+    kdown_quality_t active_q;
+    char sub_lang_pill_lbl[KDOWN_MAX_SUB_LANG_LEN + 12];
+    char meta_btn_lbl[32];
+    char thumb_btn_lbl[32];
+    int sub_note_x;
+    char sub_note[48];
+    int fmt_note_x;
+    char fmt_note[32];
 
     /* MODE_SETTINGS */
     int set_top_y;
@@ -410,158 +424,294 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
     /* MODE_PICKER */
     bool is_file_picker = st && st->picker_kind == DL_KIND_FILE;
     L->pick_hdr_y = L->canvas_y;
-    L->pick_hdr_h = PICKER_HDR_H * sc;
+    L->pick_hdr_h = (is_file_picker ? PICKER_FILE_HDR_H : PICKER_HDR_H) * sc;
     L->pick_act_h = PICKER_ACT_H * sc;
     if (L->pick_hdr_h + L->pick_act_h > L->canvas_h) {
         L->pick_hdr_h = L->canvas_h / 2;
         L->pick_act_h = L->canvas_h - L->pick_hdr_h;
     }
     L->pick_act_y = L->bot_y - L->pick_act_h;
+    L->cand_row_h = CAND_ROW_H * sc;
 
     if (!is_file_picker) {
-        bool audio_only = false;
-        int max_h = ytdlp_picker_max_height(st, &audio_only);
-        int pill_h = 24 * sc;
-        if (pill_h > L->pick_hdr_h - 4 * sc) pill_h = L->pick_hdr_h - 4 * sc;
-        int pill_y = L->pick_hdr_y + (L->pick_hdr_h - pill_h) / 2;
-        int pill_gap = 6 * sc;
-        int pill_pad = 8 * sc;
-        int total_pills_w = 0;
-        int pill_ws[QUAL_COUNT] = {0};
-        bool pill_vis[QUAL_COUNT] = {false};
-        int vis_count = 0;
-        for (int i = 0; i < QUAL_COUNT; i++) {
-            if (!ytdlp_quality_available((kdown_quality_t)i, max_h, audio_only)) continue;
-            const char *lbl = kdown_quality_label((kdown_quality_t)i);
-            pill_ws[i] = kbit_font_text_width(lbl, sc) + 2 * pill_pad;
-            pill_vis[i] = true;
-            total_pills_w += pill_ws[i];
-            if (vis_count > 0) total_pills_w += pill_gap;
-            vis_count++;
+        bool has_ff = (!st || !st->has_ffmpeg_checked) ? true : st->has_ffmpeg;
+        kdown_quality_t req_q = st ? st->quality : QUAL_BEST;
+        kdown_video_fmt_t req_vfmt = st ? st->dl_opts.video_fmt : VID_FMT_AUTO;
+        kdown_dl_opts_t def_opts;
+        kdown_dl_opts_default(&def_opts);
+        const kdown_dl_opts_t *opts_ptr = st ? &st->dl_opts : &def_opts;
+
+        ytdlp_compute_picker_info(st, req_q, req_vfmt, has_ff, &L->pinfo);
+        L->active_q = ytdlp_clamp_quality(req_q, L->pinfo.max_height, L->pinfo.audio_only);
+        if (L->active_q != req_q) {
+            ytdlp_compute_picker_info(st, L->active_q, req_vfmt, has_ff, &L->pinfo);
         }
-        int px = w - L->pad_x - total_pills_w;
-        if (px < L->pad_x) px = L->pad_x;
-        for (int i = 0; i < QUAL_COUNT; i++) {
-            if (!pill_vis[i]) continue;
-            if (pill_h > 0 && px + pill_ws[i] <= w - L->pad_x) {
-                L->qual_pills[i] = (kbit_rect_t){ px, pill_y, pill_ws[i], pill_h };
+        ytdlp_resolve_effective_opts(L->active_q, opts_ptr, &L->pinfo, has_ff, &L->peff);
+
+        L->cand_list_y = L->pick_hdr_y + L->pick_hdr_h;
+
+        /* Top candidate list header buttons: [All (a)] [Rename (n)] */
+        {
+            int bh = 22 * sc;
+            if (bh > L->pick_hdr_h - 4 * sc) bh = L->pick_hdr_h - 4 * sc;
+            int by = L->pick_hdr_y + (L->pick_hdr_h - bh) / 2;
+            int right = w - L->pad_x;
+            if (bh > 0 && st && st->cand_count > 0) {
+                int nw = kbit_font_text_width("Rename (n)", sc) + 14 * sc;
+                if (right - nw >= L->pad_x + 90 * sc) {
+                    L->picker_name_btn = (kbit_rect_t){ right - nw, by, nw, bh };
+                    right = L->picker_name_btn.x - 6 * sc;
+                }
+                if (st->cand_count > 1 && L->picker_name_btn.w > 0) {
+                    bool all_sel = (kdown_state_selected_cand_count(st) == st->cand_count);
+                    const char *albl = all_sel ? "None (a)" : "All (a)";
+                    int aw = kbit_font_text_width(albl, sc) + 14 * sc;
+                    if (right - aw >= L->pad_x + 90 * sc) {
+                        L->select_all_btn = (kbit_rect_t){ right - aw, by, aw, bh };
+                    }
+                }
             }
-            px += pill_ws[i] + pill_gap;
         }
 
-        L->pick_fmt_y = L->pick_hdr_y + L->pick_hdr_h;
-        int rem_h = L->pick_act_y - L->pick_fmt_y;
-        L->pick_fmt_h = (rem_h >= PICKER_FMT_H * sc + CAND_ROW_H * sc) ? PICKER_FMT_H * sc : 0;
+        /* Measure Output Settings panel rows */
+        int lbl_w = 64 * sc;
+        L->pick_lbl_w = lbl_w;
+        int val_x = L->pad_x + lbl_w;
+        int content_r = w - L->pad_x;
+        int avail_w = content_r - val_x;
+        int gap = 5 * sc;
+        int pad = 7 * sc;
+        int ph = 22 * sc;
 
-        if (L->pick_fmt_h > 0) {
-            int ph = 22 * sc;
-            if (ph > L->pick_fmt_h - 4 * sc) ph = L->pick_fmt_h - 4 * sc;
-            int py = L->pick_fmt_y + (L->pick_fmt_h - ph) / 2;
-            int gap = 6 * sc;
-            int pad = 8 * sc;
+        int qual_total_w = 0;
+        int qual_vis_n = 0;
+        int qws[QUAL_COUNT] = {0};
+        bool qvis[QUAL_COUNT] = {false};
+        for (int i = 0; i < QUAL_COUNT; i++) {
+            if (!ytdlp_quality_available((kdown_quality_t)i, L->pinfo.max_height, L->pinfo.audio_only)) {
+                continue;
+            }
+            qws[i] = kbit_font_text_width(kdown_quality_label((kdown_quality_t)i), sc) + 2 * pad;
+            qvis[i] = true;
+            qual_total_w += qws[i] + (qual_vis_n > 0 ? gap : 0);
+            qual_vis_n++;
+        }
 
-            /* Options toggle button on right */
-            int act_cnt = st ? kdown_dl_opts_active_count(&st->dl_opts) : 0;
-            bool opts_open = st && st->picker_opts_open;
-            char opts_lbl[32];
-            if (opts_open) {
-                snprintf(opts_lbl, sizeof(opts_lbl), "Options ^");
-            } else if (act_cnt > 0) {
-                snprintf(opts_lbl, sizeof(opts_lbl), "Options (%d) v", act_cnt);
+        int fmt_total_w = 0;
+        int vws[VID_FMT_COUNT] = {0};
+        int aws[AUD_FMT_COUNT] = {0};
+        if (L->active_q == QUAL_AUDIO) {
+            for (int i = 0; i < AUD_FMT_COUNT; i++) {
+                aws[i] = kbit_font_text_width(kdown_audio_fmt_label((kdown_audio_fmt_t)i), sc) + 2 * pad;
+                fmt_total_w += aws[i] + (i > 0 ? gap : 0);
+            }
+        } else {
+            for (int i = 0; i < VID_FMT_COUNT; i++) {
+                vws[i] = kbit_font_text_width(kdown_video_fmt_label((kdown_video_fmt_t)i), sc) + 2 * pad;
+                fmt_total_w += vws[i] + (i > 0 ? gap : 0);
+            }
+        }
+
+        /* Place Quality and Format side-by-side when there is comfortable room */
+        int sep_gap = 20 * sc;
+        bool side_by_side = (avail_w >= qual_total_w + sep_gap + fmt_total_w);
+        if (L->active_q == QUAL_AUDIO && !has_ff && side_by_side) {
+            int nw = kbit_font_text_width("no ffmpeg", sc) + 12 * sc;
+            if (avail_w < qual_total_w + sep_gap + fmt_total_w + nw) {
+                side_by_side = false;
+            }
+        }
+        L->pick_fmt_wrapped = !side_by_side;
+
+        int row_h = PICKER_OUT_ROW_H * sc;
+        int pad_y = PICKER_OUT_PAD_Y * sc;
+        int n_out_rows = side_by_side ? 3 : 4;
+        int want_out_h = 2 * pad_y + n_out_rows * row_h;
+        int rem_for_out = L->pick_act_y - L->cand_list_y;
+        /* Keep at least one candidate row visible whenever height allows */
+        if (rem_for_out >= want_out_h + L->cand_row_h) {
+            L->pick_out_h = want_out_h;
+        } else if (rem_for_out >= want_out_h + 24 * sc) {
+            L->pick_out_h = want_out_h;
+        } else {
+            L->pick_out_h = 0;
+        }
+
+        L->pick_out_y = L->pick_act_y - L->pick_out_h;
+        L->cand_list_h = L->pick_out_y - L->cand_list_y;
+        if (L->cand_list_h < 0) L->cand_list_h = 0;
+
+        if (L->pick_out_h > 0 && avail_w > 0) {
+            L->pick_q_row_y = L->pick_out_y + pad_y;
+            if (side_by_side) {
+                L->pick_fmt_row_y = L->pick_q_row_y;
+                L->pick_opts_row_y = L->pick_q_row_y + row_h;
             } else {
-                snprintf(opts_lbl, sizeof(opts_lbl), "Options v");
+                L->pick_fmt_row_y = L->pick_q_row_y + row_h;
+                L->pick_opts_row_y = L->pick_fmt_row_y + row_h;
             }
-            int ow = kbit_font_text_width(opts_lbl, sc) + 2 * pad;
-            if (ph > 0 && ow <= w - 2 * L->pad_x) {
-                L->opts_toggle_btn = (kbit_rect_t){ w - L->pad_x - ow, py, ow, ph };
-            }
-            int left_limit = L->opts_toggle_btn.w > 0 ? (L->opts_toggle_btn.x - 10 * sc)
-                                                      : (w - L->pad_x);
+            L->pick_dir_row_y = L->pick_opts_row_y + row_h;
 
-            kdown_quality_t active_q = ytdlp_clamp_quality(st ? st->quality : QUAL_BEST,
-                                                           max_h, audio_only);
-            int fx = L->pad_x + kbit_font_text_width("Fmt:", sc) + 8 * sc;
-            if (active_q == QUAL_AUDIO) {
+            /* Quality pills */
+            int qpy = L->pick_q_row_y + (row_h - ph) / 2;
+            int qx = val_x;
+            for (int i = 0; i < QUAL_COUNT; i++) {
+                if (!qvis[i]) continue;
+                if (qx + qws[i] <= content_r) {
+                    L->qual_pills[i] = (kbit_rect_t){ qx, qpy, qws[i], ph };
+                }
+                qx += qws[i] + gap;
+            }
+
+            /* Format pills (inline after '|' or wrapped onto own row) */
+            int fpy = L->pick_fmt_row_y + (row_h - ph) / 2;
+            int fx = val_x;
+            if (side_by_side) {
+                L->pick_fmt_sep_x = qx - gap + sep_gap / 2;
+                fx = qx - gap + sep_gap;
+            }
+            L->pick_fmt_lbl_x = fx;
+            if (L->active_q == QUAL_AUDIO) {
                 for (int i = 0; i < AUD_FMT_COUNT; i++) {
-                    const char *lbl = kdown_audio_fmt_label((kdown_audio_fmt_t)i);
-                    int pw = kbit_font_text_width(lbl, sc) + 2 * pad;
-                    if (ph > 0 && fx + pw <= left_limit) {
-                        L->afmt_pills[i] = (kbit_rect_t){ fx, py, pw, ph };
-                        fx += pw + gap;
+                    if (fx + aws[i] <= content_r) {
+                        L->afmt_pills[i] = (kbit_rect_t){ fx, fpy, aws[i], ph };
+                    }
+                    fx += aws[i] + gap;
+                }
+                if (!has_ff) {
+                    snprintf(L->fmt_note, sizeof(L->fmt_note), "no ffmpeg");
+                    int nw = kbit_font_text_width(L->fmt_note, sc);
+                    if (fx + 4 * sc + nw <= content_r) {
+                        L->fmt_note_x = fx + 4 * sc;
+                    } else {
+                        L->fmt_note[0] = '\0';
                     }
                 }
             } else {
                 for (int i = 0; i < VID_FMT_COUNT; i++) {
-                    const char *lbl = kdown_video_fmt_label((kdown_video_fmt_t)i);
-                    int pw = kbit_font_text_width(lbl, sc) + 2 * pad;
-                    if (ph > 0 && fx + pw <= left_limit) {
-                        L->vfmt_pills[i] = (kbit_rect_t){ fx, py, pw, ph };
-                        fx += pw + gap;
+                    if (fx + vws[i] <= content_r) {
+                        L->vfmt_pills[i] = (kbit_rect_t){ fx, fpy, vws[i], ph };
+                    }
+                    fx += vws[i] + gap;
+                }
+            }
+
+            /* Options row (context-sensitive: NO dead subtitle controls!) */
+            int opy = L->pick_opts_row_y + (row_h - ph) / 2;
+            int ox = val_x;
+            if (L->pinfo.can_subs) {
+                for (int i = 0; i < SUB_COUNT; i++) {
+                    const char *sl = kdown_sub_mode_label((kdown_sub_mode_t)i);
+                    int sw = kbit_font_text_width(sl, sc) + 2 * pad;
+                    if (ox + sw <= content_r) {
+                        L->sub_pills[i] = (kbit_rect_t){ ox, opy, sw, ph };
+                    }
+                    ox += sw + gap;
+                }
+                /* Detected language pill/cycler (only when real languages were probed) */
+                if (L->pinfo.sub_lang_count > 0) {
+                    bool is_all = (opts_ptr->sub_lang[0] &&
+                                   strcasecmp(opts_ptr->sub_lang, "all") == 0);
+                    const char *base_lang = is_all ? "All" :
+                        (L->peff.sub_lang_label[0] ? L->peff.sub_lang_label : L->pinfo.sub_langs[0]);
+                    bool is_auto = (!is_all && L->peff.sub_lang_is_auto);
+                    if (L->pinfo.sub_lang_count > 1) {
+                        if (is_auto) {
+                            snprintf(L->sub_lang_pill_lbl, sizeof(L->sub_lang_pill_lbl),
+                                     "%s* v", base_lang);
+                        } else {
+                            snprintf(L->sub_lang_pill_lbl, sizeof(L->sub_lang_pill_lbl),
+                                     "%s v", base_lang);
+                        }
+                    } else if (is_auto) {
+                        snprintf(L->sub_lang_pill_lbl, sizeof(L->sub_lang_pill_lbl),
+                                 "%s auto", base_lang);
+                    } else {
+                        snprintf(L->sub_lang_pill_lbl, sizeof(L->sub_lang_pill_lbl),
+                                 "%s", base_lang);
+                    }
+                    int lw = kbit_font_text_width(L->sub_lang_pill_lbl, sc) + 2 * pad;
+                    if (ox + lw <= content_r) {
+                        L->sub_lang_btn = (kbit_rect_t){ ox, opy, lw, ph };
+                    }
+                    ox += lw + gap;
+                }
+                if (L->pinfo.selected_count > 1 &&
+                    L->pinfo.subs_cand_count > 0 &&
+                    L->pinfo.subs_cand_count < L->pinfo.selected_count) {
+                    snprintf(L->sub_note, sizeof(L->sub_note), "(%zu/%zu)",
+                             L->pinfo.subs_cand_count, L->pinfo.selected_count);
+                    int snw = kbit_font_text_width(L->sub_note, sc);
+                    if (ox + snw <= content_r) {
+                        L->sub_note_x = ox;
+                        ox += snw + gap;
+                    } else {
+                        L->sub_note[0] = '\0';
                     }
                 }
+                ox += 10 * sc;
             }
-        }
 
-        L->pick_opts_y = L->pick_fmt_y + L->pick_fmt_h;
-        rem_h = L->pick_act_y - L->pick_opts_y;
-        bool want_opts = st && st->picker_opts_open;
-        L->pick_opts_h = (want_opts && rem_h >= PICKER_OPTS_H * sc + CAND_ROW_H * sc)
-                         ? PICKER_OPTS_H * sc : 0;
-        if (L->pick_opts_h > 0) {
-            int oh = 22 * sc;
-            if (oh > L->pick_opts_h - 4 * sc) oh = L->pick_opts_h - 4 * sc;
-            int oy = L->pick_opts_y + (L->pick_opts_h - oh) / 2;
-            int gap = 6 * sc;
-            int pad = 8 * sc;
-            int ox = L->pad_x + kbit_font_text_width("Subs:", sc) + 8 * sc;
-            for (int i = 0; i < SUB_COUNT; i++) {
-                const char *lbl = kdown_sub_mode_label((kdown_sub_mode_t)i);
-                int pw = kbit_font_text_width(lbl, sc) + 2 * pad;
-                if (oh > 0 && ox + pw <= w - L->pad_x) {
-                    L->sub_pills[i] = (kbit_rect_t){ ox, oy, pw, oh };
-                    ox += pw + gap;
-                }
+            /* Metadata toggle */
+            if (!L->pinfo.can_meta && L->pinfo.meta_disabled_reason) {
+                snprintf(L->meta_btn_lbl, sizeof(L->meta_btn_lbl), "[ ] Meta");
+            } else {
+                snprintf(L->meta_btn_lbl, sizeof(L->meta_btn_lbl), "%s",
+                         L->peff.embed_metadata ? "[x] Meta" : "[ ] Meta");
             }
-            ox += 10 * sc;
-            const char *mlbl = (st && st->dl_opts.embed_metadata) ? "[x] Meta" : "[ ] Meta";
-            int mw = kbit_font_text_width(mlbl, sc) + 2 * pad;
-            if (oh > 0 && ox + mw <= w - L->pad_x) {
-                L->meta_toggle_btn = (kbit_rect_t){ ox, oy, mw, oh };
-                ox += mw + gap;
+            int mw = kbit_font_text_width(L->meta_btn_lbl, sc) + 2 * pad;
+            if (ox + mw <= content_r) {
+                L->meta_toggle_btn = (kbit_rect_t){ ox, opy, mw, ph };
             }
-            const char *tlbl = (st && st->dl_opts.embed_thumbnail) ? "[x] Thumb" : "[ ] Thumb";
-            int tw = kbit_font_text_width(tlbl, sc) + 2 * pad;
-            if (oh > 0 && ox + tw <= w - L->pad_x) {
-                L->thumb_toggle_btn = (kbit_rect_t){ ox, oy, tw, oh };
-            }
-        }
+            ox += mw + gap;
 
-        L->pick_dir_y = L->pick_opts_y + L->pick_opts_h;
-        rem_h = L->pick_act_y - L->pick_dir_y;
-        L->pick_dir_h = (rem_h >= PICKER_DIR_H * sc + CAND_ROW_H * sc) ? PICKER_DIR_H * sc : 0;
-        if (L->pick_dir_h > 0) {
-            int bh = 22 * sc;
-            int by = L->pick_dir_y + (L->pick_dir_h - bh) / 2;
-            int bw = kbit_font_text_width("Folder (d)", sc) + 16 * sc;
-            if (bw < w - 2 * L->pad_x) {
-                L->picker_dir_btn = (kbit_rect_t){ w - L->pad_x - bw, by, bw, bh };
-                int nw = kbit_font_text_width("Rename (n)", sc) + 16 * sc;
-                int nx = L->picker_dir_btn.x - 6 * sc - nw;
-                if (nx >= L->pad_x + 40 * sc) {
-                    L->picker_name_btn = (kbit_rect_t){ nx, by, nw, bh };
+            /* Thumbnail toggle */
+            if (!L->pinfo.can_thumb && L->pinfo.thumb_disabled_reason) {
+                snprintf(L->thumb_btn_lbl, sizeof(L->thumb_btn_lbl),
+                         "[ ] Thumb (%s)", L->pinfo.thumb_disabled_reason);
+            } else {
+                snprintf(L->thumb_btn_lbl, sizeof(L->thumb_btn_lbl), "%s",
+                         L->peff.embed_thumbnail ? "[x] Thumb" : "[ ] Thumb");
+            }
+            int tw = kbit_font_text_width(L->thumb_btn_lbl, sc) + 2 * pad;
+            if (ox + tw > content_r && !L->pinfo.can_thumb) {
+                snprintf(L->thumb_btn_lbl, sizeof(L->thumb_btn_lbl), "[ ] Thumb");
+                tw = kbit_font_text_width(L->thumb_btn_lbl, sc) + 2 * pad;
+            }
+            if (ox + tw <= content_r) {
+                L->thumb_toggle_btn = (kbit_rect_t){ ox, opy, tw, ph };
+                ox += tw + gap;
+            }
+
+            /* Clear subtle note when subtitles are genuinely absent */
+            if (L->active_q != QUAL_AUDIO && !L->pinfo.can_subs &&
+                L->pinfo.sub_disabled_reason) {
+                snprintf(L->sub_note, sizeof(L->sub_note), "\xC2\xB7 %s",
+                         L->pinfo.sub_disabled_reason);
+                int nw = kbit_font_text_width(L->sub_note, sc);
+                if (ox + 6 * sc + nw <= content_r) {
+                    L->sub_note_x = ox + 6 * sc;
+                } else {
+                    L->sub_note[0] = '\0';
                 }
-                if (st && st->cand_count > 1 && L->picker_name_btn.w > 0) {
-                    bool all_sel = (kdown_state_selected_cand_count(st) == st->cand_count);
-                    const char *albl = all_sel ? "None (a)" : "All (a)";
-                    int aw = kbit_font_text_width(albl, sc) + 16 * sc;
-                    int ax = L->picker_name_btn.x - 6 * sc - aw;
-                    if (ax >= L->pad_x + 120 * sc) {
-                        L->select_all_btn = (kbit_rect_t){ ax, by, aw, bh };
-                    }
+            } else if (!L->pinfo.can_meta && L->pinfo.meta_disabled_reason && !L->sub_note[0]) {
+                snprintf(L->sub_note, sizeof(L->sub_note), "\xC2\xB7 %s",
+                         L->pinfo.meta_disabled_reason);
+                int nw = kbit_font_text_width(L->sub_note, sc);
+                if (ox + 6 * sc + nw <= content_r) {
+                    L->sub_note_x = ox + 6 * sc;
+                } else {
+                    L->sub_note[0] = '\0';
                 }
             }
+
+            /* Save to row: live output preview + [Folder (d)] button */
+            int dpy = L->pick_dir_row_y + (row_h - ph) / 2;
+            int bw = kbit_font_text_width("Folder (d)", sc) + 14 * sc;
+            if (bw < avail_w) {
+                L->picker_dir_btn = (kbit_rect_t){ content_r - bw, dpy, bw, ph };
+            }
         }
-        L->cand_list_y = L->pick_dir_y + L->pick_dir_h;
     } else {
         L->cand_list_y = L->pick_hdr_y + L->pick_hdr_h;
         int row_h = FILE_ROW_H * sc;
@@ -590,11 +740,9 @@ static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
             }
             L->file_dir_box = (kbit_rect_t){ val_x, by, w - L->pad_x - val_x, bh };
         }
+        L->cand_list_h = L->pick_act_y - L->cand_list_y;
+        if (L->cand_list_h < 0) L->cand_list_h = 0;
     }
-
-    L->cand_list_h = L->pick_act_y - L->cand_list_y;
-    if (L->cand_list_h < 0) L->cand_list_h = 0;
-    L->cand_row_h = CAND_ROW_H * sc;
 
     /* Picker footer action buttons */
     {
@@ -731,15 +879,26 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
         if (st->picker_kind == DL_KIND_FILE) {
             hint = "Enter download   n rename file   d override folder   Esc cancel";
         } else {
-            bool audio_only = false;
-            int max_h = ytdlp_picker_max_height(st, &audio_only);
             int avail_q = 0;
             for (int i = 0; i < QUAL_COUNT; i++) {
-                if (ytdlp_quality_available((kdown_quality_t)i, max_h, audio_only)) avail_q++;
+                if (ytdlp_quality_available((kdown_quality_t)i, L->pinfo.max_height, L->pinfo.audio_only)) {
+                    avail_q++;
+                }
             }
-            snprintf(hint_buf, sizeof(hint_buf),
-                     "Space toggle   1-%d qual   f fmt   o opts   c subs   m meta   t thumb   n rename   d dir   Enter download",
-                     avail_q > 0 ? avail_q : 1);
+            if (avail_q < 1) avail_q = 1;
+            if (L->pinfo.can_subs && L->pinfo.sub_lang_count > 1) {
+                snprintf(hint_buf, sizeof(hint_buf),
+                         "Space sel  1-%d qual  f fmt  c subs  g lang  m meta  t thumb  n name  d dir  Enter dl",
+                         avail_q);
+            } else if (L->pinfo.can_subs) {
+                snprintf(hint_buf, sizeof(hint_buf),
+                         "Space sel  1-%d qual  f fmt  c subs  m meta  t thumb  n rename  d dir  Enter dl",
+                         avail_q);
+            } else {
+                snprintf(hint_buf, sizeof(hint_buf),
+                         "Space sel  1-%d qual  f fmt  m meta  t thumb  n rename  d dir  Enter dl",
+                         avail_q);
+            }
             hint = hint_buf;
         }
     } else if (st->mode == MODE_SETTINGS) {
@@ -1168,6 +1327,61 @@ static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
     render_picker_footer(ui, L, st, info, st->cand_count > 0, hit);
 }
 
+static void picker_format_preview_path(const kdown_state_t *st,
+                                       const ui_layout_t *L,
+                                       char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!st) return;
+
+    char short_dir[KDOWN_MAX_PATH];
+    shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
+    if (!short_dir[0]) snprintf(short_dir, sizeof(short_dir), "~");
+
+    size_t sel_cnt = kdown_state_selected_cand_count(st);
+    const kdown_candidate_t *single = NULL;
+    if (sel_cnt == 1) {
+        for (size_t i = 0; i < st->cand_count; i++) {
+            if (st->cands[i].selected) { single = &st->cands[i]; break; }
+        }
+    } else if (sel_cnt == 0 && st->cand_count > 0) {
+        size_t focus = (st->cand_sel < st->cand_count) ? st->cand_sel : 0;
+        single = &st->cands[focus];
+    }
+
+    kdown_dl_opts_t prev_opts;
+    kdown_dl_opts_default(&prev_opts);
+    prev_opts.video_fmt = L->peff.video_fmt;
+    prev_opts.audio_fmt = L->peff.audio_fmt;
+
+    if (single) {
+        const char *base = single->filename[0] ? single->filename : single->title;
+        char suf[KDOWN_MAX_EXT + 2];
+        ytdlp_candidate_rename_suffix_ex(single, L->active_q, &prev_opts, suf, sizeof(suf));
+        bool has_suf = false;
+        if (suf[0] && base && base[0]) {
+            size_t bl = strlen(base), sl = strlen(suf);
+            if (bl > sl && strcasecmp(base + bl - sl, suf) == 0) has_suf = true;
+        }
+        size_t dl = strlen(short_dir);
+        const char *sep = (dl > 0 && short_dir[dl - 1] == '/') ? "" : "/";
+        snprintf(out, cap, "-> %s%s%s%s",
+                 short_dir, sep, (base && base[0]) ? base : "video",
+                 (!has_suf && suf[0]) ? suf : "");
+    } else if (sel_cnt > 1) {
+        const char *ext = (L->active_q == QUAL_AUDIO)
+            ? kdown_audio_fmt_ext(prev_opts.audio_fmt)
+            : kdown_video_fmt_ext(prev_opts.video_fmt);
+        if (ext && ext[0]) {
+            snprintf(out, cap, "-> %s  (%zu files \xC2\xB7 .%s)", short_dir, sel_cnt, ext);
+        } else {
+            snprintf(out, cap, "-> %s  (%zu files)", short_dir, sel_cnt);
+        }
+    } else {
+        snprintf(out, cap, "-> %s", short_dir);
+    }
+}
+
 static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
                           kdown_state_t *st, char *edit_buf, size_t edit_cap,
                           int *cand_scroll_px, kdown_hit_t *hit) {
@@ -1179,180 +1393,46 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
+    bool has_ff = (!st->has_ffmpeg_checked) ? true : st->has_ffmpeg;
 
+    /* 1. Compact Candidate List Header */
     kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_hdr_y, c->w, L->pick_hdr_h }, t->sub_bg);
     kbit_draw_hline(c, 0, L->pick_hdr_y + L->pick_hdr_h - sc, c->w, t->hairline, sc);
 
-    bool audio_only = false;
-    int max_h = ytdlp_picker_max_height(st, &audio_only);
-    kdown_quality_t active_q = ytdlp_clamp_quality(st->quality, max_h, audio_only);
-
     int hty = L->pick_hdr_y + (L->pick_hdr_h - KBIT_FONT_H * sc) / 2;
-    int pills_left = c->w - L->pad_x;
-    for (int i = 0; i < QUAL_COUNT; i++) {
-        if (L->qual_pills[i].w > 0 && L->qual_pills[i].x < pills_left) {
-            pills_left = L->qual_pills[i].x;
-        }
+    char hdr_lbl[64];
+    if (st->cand_count > 1) {
+        snprintf(hdr_lbl, sizeof(hdr_lbl), "Videos (%zu)", st->cand_count);
+    } else if (L->pinfo.audio_only) {
+        snprintf(hdr_lbl, sizeof(hdr_lbl), "Audio");
+    } else {
+        snprintf(hdr_lbl, sizeof(hdr_lbl), "Video");
     }
-    int hdr_left_max = pills_left - L->pad_x - 12 * sc;
-    if (hdr_left_max > 0) {
-        kbit_draw_text_clipped(c, L->pad_x, hty, hdr_left_max,
-                               "Select video(s) to download", t->text_pri);
+    int btns_left = c->w - L->pad_x;
+    if (L->picker_name_btn.w > 0 && L->picker_name_btn.x < btns_left) {
+        btns_left = L->picker_name_btn.x;
     }
-
-    for (int i = 0; i < QUAL_COUNT; i++) {
-        kbit_rect_t r = L->qual_pills[i];
-        if (r.w <= 0 || r.h <= 0) continue;
-        const char *lbl = kdown_quality_label((kdown_quality_t)i);
-        char pid[24];
-        snprintf(pid, sizeof(pid), "qual_pill_%d", i);
-        bool hov = reg_region(ui, pid, lbl, r, false, hit, HIT_QUALITY_PILL, i);
-        draw_pill_btn(c, t, r, lbl, active_q == (kdown_quality_t)i, hov, false);
+    if (L->select_all_btn.w > 0 && L->select_all_btn.x < btns_left) {
+        btns_left = L->select_all_btn.x;
     }
-
-    /* Compact Format selector & Options toggle strip */
-    if (L->pick_fmt_h > 0) {
-        kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_fmt_y, c->w, L->pick_fmt_h }, t->bg);
-        kbit_draw_hline(c, 0, L->pick_fmt_y + L->pick_fmt_h - sc, c->w, t->row_sep, sc);
-        int fty = L->pick_fmt_y + (L->pick_fmt_h - KBIT_FONT_H * sc) / 2;
-        kbit_draw_text(c, L->pad_x, fty, "Fmt:", t->text_dim);
-
-        if (active_q == QUAL_AUDIO) {
-            for (int i = 0; i < AUD_FMT_COUNT; i++) {
-                kbit_rect_t r = L->afmt_pills[i];
-                if (r.w <= 0 || r.h <= 0) continue;
-                const char *lbl = kdown_audio_fmt_label((kdown_audio_fmt_t)i);
-                char aid[24];
-                snprintf(aid, sizeof(aid), "afmt_pill_%d", i);
-                bool hov = reg_region(ui, aid, lbl, r, false, hit, HIT_AUDIO_FMT_PILL, i);
-                draw_pill_btn(c, t, r, lbl, st->dl_opts.audio_fmt == (kdown_audio_fmt_t)i,
-                              hov, false);
-            }
-        } else {
-            for (int i = 0; i < VID_FMT_COUNT; i++) {
-                kbit_rect_t r = L->vfmt_pills[i];
-                if (r.w <= 0 || r.h <= 0) continue;
-                const char *lbl = kdown_video_fmt_label((kdown_video_fmt_t)i);
-                char vid[24];
-                snprintf(vid, sizeof(vid), "vfmt_pill_%d", i);
-                bool hov = reg_region(ui, vid, lbl, r, false, hit, HIT_VIDEO_FMT_PILL, i);
-                draw_pill_btn(c, t, r, lbl, st->dl_opts.video_fmt == (kdown_video_fmt_t)i,
-                              hov, false);
-            }
-        }
-
-        if (L->opts_toggle_btn.w > 0 && L->opts_toggle_btn.h > 0) {
-            int act_cnt = kdown_dl_opts_active_count(&st->dl_opts);
-            char opts_lbl[32];
-            if (st->picker_opts_open) {
-                snprintf(opts_lbl, sizeof(opts_lbl), "Options ^");
-            } else if (act_cnt > 0) {
-                snprintf(opts_lbl, sizeof(opts_lbl), "Options (%d) v", act_cnt);
-            } else {
-                snprintf(opts_lbl, sizeof(opts_lbl), "Options v");
-            }
-            bool ohov = reg_region(ui, "btn_opts_toggle", opts_lbl, L->opts_toggle_btn,
-                                   false, hit, HIT_OPTIONS_TOGGLE, 0);
-            draw_pill_btn(c, t, L->opts_toggle_btn, opts_lbl,
-                          st->picker_opts_open || act_cnt > 0, ohov, false);
-        }
+    int hdr_max = btns_left - L->pad_x - 10 * sc;
+    if (hdr_max > 0) {
+        kbit_draw_text_clipped(c, L->pad_x, hty, hdr_max, hdr_lbl, t->text_pri);
+    }
+    if (L->select_all_btn.w > 0 && st->cand_count > 1) {
+        bool all_sel = (kdown_state_selected_cand_count(st) == st->cand_count);
+        const char *albl = all_sel ? "None (a)" : "All (a)";
+        bool ahov = reg_region(ui, "btn_select_all", albl, L->select_all_btn,
+                               false, hit, HIT_SELECT_ALL_BTN, 0);
+        draw_pill_btn(c, t, L->select_all_btn, albl, false, ahov, false);
+    }
+    if (L->picker_name_btn.w > 0 && st->cand_count > 0) {
+        bool nhov = reg_region(ui, "btn_picker_name", "Rename (n)", L->picker_name_btn,
+                               false, hit, HIT_PICKER_NAME_BTN, 0);
+        draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, nhov, false);
     }
 
-    /* Collapsible Download Options bar (Subtitles, Metadata, Thumbnail) */
-    if (L->pick_opts_h > 0) {
-        kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_opts_y, c->w, L->pick_opts_h }, t->sub_bg);
-        kbit_draw_hline(c, 0, L->pick_opts_y + L->pick_opts_h - sc, c->w, t->row_sep, sc);
-        int oty = L->pick_opts_y + (L->pick_opts_h - KBIT_FONT_H * sc) / 2;
-        kbit_draw_text(c, L->pad_x, oty, "Subs:", t->text_dim);
-
-        int right_used = L->pad_x;
-        for (int i = 0; i < SUB_COUNT; i++) {
-            kbit_rect_t r = L->sub_pills[i];
-            if (r.w <= 0 || r.h <= 0) continue;
-            const char *lbl = kdown_sub_mode_label((kdown_sub_mode_t)i);
-            char sid[24];
-            snprintf(sid, sizeof(sid), "sub_pill_%d", i);
-            bool hov = reg_region(ui, sid, lbl, r, false, hit, HIT_SUB_MODE_PILL, i);
-            draw_pill_btn(c, t, r, lbl, st->dl_opts.sub_mode == (kdown_sub_mode_t)i,
-                          hov, false);
-            if (r.x + r.w > right_used) right_used = r.x + r.w;
-        }
-        if (L->meta_toggle_btn.w > 0 && L->meta_toggle_btn.h > 0) {
-            const char *mlbl = st->dl_opts.embed_metadata ? "[x] Meta" : "[ ] Meta";
-            bool hov = reg_region(ui, "btn_meta_toggle", mlbl, L->meta_toggle_btn,
-                                  false, hit, HIT_META_TOGGLE, 0);
-            draw_pill_btn(c, t, L->meta_toggle_btn, mlbl, st->dl_opts.embed_metadata, hov, false);
-            if (L->meta_toggle_btn.x + L->meta_toggle_btn.w > right_used) {
-                right_used = L->meta_toggle_btn.x + L->meta_toggle_btn.w;
-            }
-        }
-        if (L->thumb_toggle_btn.w > 0 && L->thumb_toggle_btn.h > 0) {
-            const char *tlbl = st->dl_opts.embed_thumbnail ? "[x] Thumb" : "[ ] Thumb";
-            bool hov = reg_region(ui, "btn_thumb_toggle", tlbl, L->thumb_toggle_btn,
-                                  false, hit, HIT_THUMB_TOGGLE, 0);
-            draw_pill_btn(c, t, L->thumb_toggle_btn, tlbl, st->dl_opts.embed_thumbnail, hov, false);
-            if (L->thumb_toggle_btn.x + L->thumb_toggle_btn.w > right_used) {
-                right_used = L->thumb_toggle_btn.x + L->thumb_toggle_btn.w;
-            }
-        }
-        if (st->has_ffmpeg_checked && !st->has_ffmpeg) {
-            const char *warn = "ffmpeg missing";
-            int ww = kbit_font_text_width(warn, sc);
-            if (c->w - L->pad_x - ww > right_used + 12 * sc) {
-                kbit_draw_text(c, c->w - L->pad_x - ww, oty, warn, t->amber);
-            }
-        }
-    }
-
-    /* Slim destination / rename / select-all sub-strip */
-    if (L->pick_dir_h > 0) {
-        kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_dir_y, c->w, L->pick_dir_h }, t->bg);
-        kbit_draw_hline(c, 0, L->pick_dir_y + L->pick_dir_h - sc, c->w, t->row_sep, sc);
-        if (st->edit_target == EDIT_PICKER_NAME) {
-            kbit_rect_t box = { L->pad_x, L->pick_dir_y + 3 * sc,
-                                c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
-            place_text_input(ui, "edit_picker_name", box, edit_buf, edit_cap,
-                             "Name: ", st->edit_suffix, true, hit);
-        } else if (st->edit_target == EDIT_PICKER_DIR) {
-            kbit_rect_t box = { L->pad_x, L->pick_dir_y + 3 * sc,
-                                c->w - 2 * L->pad_x, L->pick_dir_h - 6 * sc };
-            place_text_input(ui, "edit_picker_dir", box, edit_buf, edit_cap,
-                             "Folder: ", NULL, false, hit);
-        } else {
-            char short_dir[KDOWN_MAX_PATH];
-            char dest_line[KDOWN_MAX_PATH + 24];
-            shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
-            snprintf(dest_line, sizeof(dest_line), "Save to: -> %s", short_dir);
-            int right_x = (L->select_all_btn.w > 0 && st->cand_count > 1) ? L->select_all_btn.x :
-                          ((L->picker_name_btn.w > 0 && st->cand_count > 0) ? L->picker_name_btn.x :
-                          (L->picker_dir_btn.w > 0 ? L->picker_dir_btn.x : c->w - L->pad_x));
-            int max_w = right_x - L->pad_x - 10 * sc;
-            if (max_w > 0) {
-                place_selectable_label(ui, "picker_dir_lbl",
-                                       (kbit_rect_t){ L->pad_x, L->pick_dir_y, max_w, L->pick_dir_h },
-                                       (kbit_rect_t){ 0, L->pick_dir_y, c->w, L->pick_dir_h },
-                                       dest_line, t->text_sec);
-            }
-            if (L->select_all_btn.w > 0 && st->cand_count > 1) {
-                bool all_sel = (kdown_state_selected_cand_count(st) == st->cand_count);
-                const char *albl = all_sel ? "None (a)" : "All (a)";
-                bool ahov = reg_region(ui, "btn_select_all", albl, L->select_all_btn,
-                                       false, hit, HIT_SELECT_ALL_BTN, 0);
-                draw_pill_btn(c, t, L->select_all_btn, albl, false, ahov, false);
-            }
-            if (L->picker_name_btn.w > 0 && st->cand_count > 0) {
-                bool nhov = reg_region(ui, "btn_picker_name", "Rename (n)", L->picker_name_btn,
-                                       false, hit, HIT_PICKER_NAME_BTN, 0);
-                draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, nhov, false);
-            }
-            if (L->picker_dir_btn.w > 0) {
-                bool hov = reg_region(ui, "btn_picker_dir", "Folder (d)", L->picker_dir_btn, false,
-                                      hit, HIT_PICKER_DIR_BTN, 0);
-                draw_pill_btn(c, t, L->picker_dir_btn, "Folder (d)", false, hov, false);
-            }
-        }
-    }
-
+    /* 2. Scannable Candidate List */
     if (st->cand_count == 0) {
         int mid_y = L->cand_list_y + (L->cand_list_h - KBIT_FONT_H * sc) / 2;
         draw_text_centered(c, mid_y, c->w - 2 * L->pad_x, "No videos found", t->text_sec);
@@ -1389,8 +1469,8 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
             const kdown_candidate_t *cand = &st->cands[i];
             bool focused = (i == st->cand_sel);
             kbit_rect_t row_r = { 0, ry, c->w - sb_reserve, rh };
-            int y1 = ry + 6 * sc;
-            int y2 = ry + 24 * sc;
+            int y1 = ry + 7 * sc;
+            int y2 = ry + 26 * sc;
             kbit_rect_t row_hit_r = { 0, ry, c->w - sb_reserve, y2 - ry - sc };
             const char *title = cand->title[0] ? cand->title : cand->url;
 
@@ -1421,16 +1501,37 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
                                    cand->selected ? t->text_pri : t->text_sec);
 
             if (y2 + KBIT_FONT_H * sc <= ry + rh + 2 * sc) {
-                const char *src_tag = (cand->source == CAND_SRC_DOM) ? "dom" :
-                                      (cand->source == CAND_SRC_PAGE ? "page" :
-                                      (cand->source == CAND_SRC_FILE ? "file" : "yt-dlp"));
-                int sx = kbit_draw_text(c, text_x, y2, src_tag, t->text_dim);
+                /* Right-side compact status tag for subtitles/audio */
+                char sub_tag[32];
+                sub_tag[0] = '\0';
+                if (cand->has_manual_subs) {
+                    if (cand->manual_total > 1) {
+                        snprintf(sub_tag, sizeof(sub_tag), "[SUB:%zu]", cand->manual_total);
+                    } else {
+                        snprintf(sub_tag, sizeof(sub_tag), "[SUB]");
+                    }
+                } else if (cand->has_auto_subs) {
+                    snprintf(sub_tag, sizeof(sub_tag), "[CC auto]");
+                } else if (ytdlp_candidate_is_audio_only(cand)) {
+                    snprintf(sub_tag, sizeof(sub_tag), "[AUDIO]");
+                }
+
+                int detail_r = content_r;
+                if (sub_tag[0]) {
+                    int tag_w = kbit_font_text_width(sub_tag, sc);
+                    if (tag_w + 14 * sc < detail_r - text_x) {
+                        kbit_draw_text(c, detail_r - tag_w, y2, sub_tag,
+                                       cand->has_manual_subs ? t->text_sec : t->text_dim);
+                        detail_r -= (tag_w + 10 * sc);
+                    }
+                }
+
                 char detail[256];
                 ytdlp_format_candidate_detail(cand, detail, sizeof(detail));
-                if (detail[0] && sx + 12 * sc < content_r) {
+                if (detail[0] && text_x < detail_r) {
                     char did[32];
                     snprintf(did, sizeof(did), "cand_detail_%zu", i);
-                    kbit_rect_t dbox = { sx + 12 * sc, y2, content_r - (sx + 12 * sc), KBIT_FONT_H * sc };
+                    kbit_rect_t dbox = { text_x, y2, detail_r - text_x, KBIT_FONT_H * sc };
                     place_selectable_label(ui, did, dbox, lst.list_rect, detail, t->text_dim);
                 }
             }
@@ -1444,10 +1545,148 @@ static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
         st->cand_scroll = (L->cand_row_h > 0) ? (size_t)(lst.scroll_px / L->cand_row_h) : 0;
     }
 
+    /* 3. Unified Output Settings Panel (Quality / Format / Options / Live Preview) */
+    if (L->pick_out_h > 0) {
+        int row_h = PICKER_OUT_ROW_H * sc;
+        int content_r = c->w - L->pad_x;
+        int val_x = L->pad_x + L->pick_lbl_w;
+
+        kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_out_y, c->w, L->pick_out_h }, t->sub_bg);
+        kbit_draw_hline(c, 0, L->pick_out_y, c->w, t->hairline, sc);
+
+        /* Row 1: Output (Quality + inline Format when wide) */
+        int qty = L->pick_q_row_y + (row_h - KBIT_FONT_H * sc) / 2;
+        kbit_draw_text(c, L->pad_x, qty, L->pick_fmt_wrapped ? "Quality" : "Output", t->text_dim);
+        for (int i = 0; i < QUAL_COUNT; i++) {
+            kbit_rect_t r = L->qual_pills[i];
+            if (r.w <= 0 || r.h <= 0) continue;
+            const char *lbl = kdown_quality_label((kdown_quality_t)i);
+            char pid[24];
+            snprintf(pid, sizeof(pid), "qual_pill_%d", i);
+            bool hov = reg_region(ui, pid, lbl, r, false, hit, HIT_QUALITY_PILL, i);
+            draw_pill_btn(c, t, r, lbl, L->active_q == (kdown_quality_t)i, hov, false);
+        }
+
+        /* Format pills (inline separator or wrapped row) */
+        if (L->pick_fmt_wrapped) {
+            int fty = L->pick_fmt_row_y + (row_h - KBIT_FONT_H * sc) / 2;
+            kbit_draw_text(c, L->pad_x, fty, "Format", t->text_dim);
+        } else if (L->pick_fmt_sep_x > L->pad_x) {
+            kbit_draw_vline(c, L->pick_fmt_sep_x, L->pick_q_row_y + 5 * sc,
+                            row_h - 10 * sc, t->hairline, sc);
+        }
+
+        if (L->active_q == QUAL_AUDIO) {
+            for (int i = 0; i < AUD_FMT_COUNT; i++) {
+                kbit_rect_t r = L->afmt_pills[i];
+                if (r.w <= 0 || r.h <= 0) continue;
+                bool dis = (i != AUD_FMT_ORIG && !has_ff);
+                const char *lbl = kdown_audio_fmt_label((kdown_audio_fmt_t)i);
+                char aid[24];
+                snprintf(aid, sizeof(aid), "afmt_pill_%d", i);
+                bool hov = dis ? false : reg_region(ui, aid, lbl, r, false, hit, HIT_AUDIO_FMT_PILL, i);
+                draw_pill_btn(c, t, r, lbl, L->peff.audio_fmt == (kdown_audio_fmt_t)i, hov, dis);
+            }
+            if (L->fmt_note[0] && L->fmt_note_x > 0) {
+                int fty = L->pick_fmt_row_y + (row_h - KBIT_FONT_H * sc) / 2;
+                kbit_draw_text(c, L->fmt_note_x, fty, L->fmt_note, t->amber);
+            }
+        } else {
+            for (int i = 0; i < VID_FMT_COUNT; i++) {
+                kbit_rect_t r = L->vfmt_pills[i];
+                if (r.w <= 0 || r.h <= 0) continue;
+                bool dis = (i != VID_FMT_AUTO && !has_ff);
+                const char *lbl = kdown_video_fmt_label((kdown_video_fmt_t)i);
+                char vid[24];
+                snprintf(vid, sizeof(vid), "vfmt_pill_%d", i);
+                bool hov = dis ? false : reg_region(ui, vid, lbl, r, false, hit, HIT_VIDEO_FMT_PILL, i);
+                draw_pill_btn(c, t, r, lbl, L->peff.video_fmt == (kdown_video_fmt_t)i, hov, dis);
+            }
+        }
+
+        /* Row 2: Context-sensitive Options (NO dead subtitle controls!) */
+        int oty = L->pick_opts_row_y + (row_h - KBIT_FONT_H * sc) / 2;
+        kbit_draw_text(c, L->pad_x, oty, "Options", t->text_dim);
+
+        if (L->pinfo.can_subs) {
+            for (int i = 0; i < SUB_COUNT; i++) {
+                kbit_rect_t r = L->sub_pills[i];
+                if (r.w <= 0 || r.h <= 0) continue;
+                bool dis = (i == SUB_EMBED && !L->pinfo.can_embed_subs);
+                const char *lbl = kdown_sub_mode_label((kdown_sub_mode_t)i);
+                char sid[24];
+                snprintf(sid, sizeof(sid), "sub_pill_%d", i);
+                bool hov = dis ? false : reg_region(ui, sid, lbl, r, false, hit, HIT_SUB_MODE_PILL, i);
+                draw_pill_btn(c, t, r, lbl, L->peff.sub_mode == (kdown_sub_mode_t)i, hov, dis);
+            }
+            if (L->sub_lang_btn.w > 0 && L->sub_lang_pill_lbl[0]) {
+                bool clickable = (L->pinfo.sub_lang_count > 1);
+                bool hov = clickable ? reg_region(ui, "btn_sub_lang", L->sub_lang_pill_lbl,
+                                                  L->sub_lang_btn, false, hit, HIT_SUB_LANG_BTN, 0)
+                                     : false;
+                draw_pill_btn(c, t, L->sub_lang_btn, L->sub_lang_pill_lbl,
+                              false, hov, !clickable);
+            }
+        }
+
+        if (L->meta_toggle_btn.w > 0) {
+            bool dis = !L->pinfo.can_meta;
+            bool hov = dis ? false : reg_region(ui, "btn_meta_toggle", L->meta_btn_lbl,
+                                                L->meta_toggle_btn, false, hit, HIT_META_TOGGLE, 0);
+            draw_pill_btn(c, t, L->meta_toggle_btn, L->meta_btn_lbl,
+                          L->peff.embed_metadata, hov, dis);
+        }
+        if (L->thumb_toggle_btn.w > 0) {
+            bool dis = !L->pinfo.can_thumb;
+            bool hov = dis ? false : reg_region(ui, "btn_thumb_toggle", L->thumb_btn_lbl,
+                                                L->thumb_toggle_btn, false, hit, HIT_THUMB_TOGGLE, 0);
+            draw_pill_btn(c, t, L->thumb_toggle_btn, L->thumb_btn_lbl,
+                          L->peff.embed_thumbnail, hov, dis);
+        }
+        if (L->sub_note[0] && L->sub_note_x > 0) {
+            kbit_draw_text(c, L->sub_note_x, oty, L->sub_note,
+                           (!L->pinfo.can_meta) ? t->amber : t->text_dim);
+        }
+
+        /* Row 3: Save to / Live Output Preview (or inline Rename/Folder input) */
+        int dty = L->pick_dir_row_y + (row_h - KBIT_FONT_H * sc) / 2;
+        if (st->edit_target == EDIT_PICKER_NAME) {
+            kbit_draw_text(c, L->pad_x, dty, "Rename", t->text_dim);
+            kbit_rect_t box = { val_x, L->pick_dir_row_y + 2 * sc,
+                                content_r - val_x, row_h - 4 * sc };
+            place_text_input(ui, "edit_picker_name", box, edit_buf, edit_cap,
+                             NULL, st->edit_suffix, true, hit);
+        } else if (st->edit_target == EDIT_PICKER_DIR) {
+            kbit_draw_text(c, L->pad_x, dty, "Folder", t->text_dim);
+            kbit_rect_t box = { val_x, L->pick_dir_row_y + 2 * sc,
+                                content_r - val_x, row_h - 4 * sc };
+            place_text_input(ui, "edit_picker_dir", box, edit_buf, edit_cap,
+                             NULL, NULL, false, hit);
+        } else {
+            kbit_draw_text(c, L->pad_x, dty, "Save to", t->text_dim);
+            char preview[KDOWN_MAX_PATH + KDOWN_MAX_TITLE + 32];
+            picker_format_preview_path(st, L, preview, sizeof(preview));
+            int right_x = (L->picker_dir_btn.w > 0) ? L->picker_dir_btn.x : content_r;
+            int pmax = right_x - val_x - 10 * sc;
+            if (pmax > 0) {
+                place_selectable_label(ui, "picker_preview_lbl",
+                                       (kbit_rect_t){ val_x, L->pick_dir_row_y, pmax, row_h },
+                                       (kbit_rect_t){ 0, L->pick_dir_row_y, c->w, row_h },
+                                       preview, t->text_sec);
+            }
+            if (L->picker_dir_btn.w > 0) {
+                bool hov = reg_region(ui, "btn_picker_dir", "Folder (d)", L->picker_dir_btn, false,
+                                      hit, HIT_PICKER_DIR_BTN, 0);
+                draw_pill_btn(c, t, L->picker_dir_btn, "Folder (d)", false, hov, false);
+            }
+        }
+    }
+
+    /* 4. Effective Summary & Action Bar */
     size_t sel_cnt = kdown_state_selected_cand_count(st);
-    char summary[128];
-    kdown_dl_opts_summary(active_q, &st->dl_opts, summary, sizeof(summary));
-    char info[192];
+    char summary[160];
+    kdown_dl_opts_summary_eff(L->active_q, &L->peff, summary, sizeof(summary));
+    char info[224];
     if (st->cand_count > 1) {
         snprintf(info, sizeof(info), "%zu/%zu sel \xC2\xB7 %s",
                  sel_cnt, st->cand_count, summary);

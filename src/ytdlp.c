@@ -467,10 +467,357 @@ bool ytdlp_candidate_is_audio_only(const kdown_candidate_t *cand) {
     return false;
 }
 
-int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only) {
-    if (out_audio_only) *out_audio_only = false;
-    if (!st || st->cand_count == 0 || st->picker_kind != DL_KIND_MEDIA) return 0;
+bool ytdlp_candidate_has_subs(const kdown_candidate_t *cand) {
+    if (!cand) return false;
+    return cand->has_manual_subs || cand->has_auto_subs;
+}
 
+static bool is_valid_sub_lang_char(unsigned char c) {
+    return isalnum(c) || c == '-' || c == '_' || c == '.' || c == '+';
+}
+
+static bool is_ignored_sub_lang(const char *lang) {
+    if (!lang || !lang[0]) return true;
+    /* Reject leading '-' so a malicious key can never act as a yt-dlp flag */
+    if (lang[0] == '-') return true;
+    if (strncasecmp(lang, "live_chat", 9) == 0) return true;
+    if (strcasecmp(lang, "danmaku") == 0) return true;
+    if (strcasecmp(lang, "rechat") == 0) return true;
+    if (strcasecmp(lang, "NA") == 0 || strcasecmp(lang, "none") == 0 ||
+        strcasecmp(lang, "null") == 0) return true;
+    for (const char *p = lang; *p; p++) {
+        if (!is_valid_sub_lang_char((unsigned char)*p)) return true;
+    }
+    return false;
+}
+
+static int sub_lang_rank(const char *lang) {
+    if (!lang || !lang[0]) return 99;
+    if (strcasecmp(lang, "id") == 0 || strcasecmp(lang, "en") == 0) return 0;
+    size_t len = strlen(lang);
+    if (len > 5 && strcasecmp(lang + len - 5, "-orig") == 0) return 1;
+    if (strncasecmp(lang, "id-", 3) == 0 || strncasecmp(lang, "id_", 3) == 0 ||
+        strncasecmp(lang, "en-", 3) == 0 || strncasecmp(lang, "en_", 3) == 0) return 2;
+    static const char *const k_common[] = {
+        "ja", "ko", "zh", "es", "fr", "de", "pt", "ru", "ar", "vi", "th", "ms"
+    };
+    for (size_t i = 0; i < sizeof(k_common) / sizeof(k_common[0]); i++) {
+        size_t cl = strlen(k_common[i]);
+        if (strcasecmp(lang, k_common[i]) == 0 ||
+            (strncasecmp(lang, k_common[i], cl) == 0 &&
+             (lang[cl] == '-' || lang[cl] == '_'))) {
+            return 3;
+        }
+    }
+    return 4;
+}
+
+static bool sub_lang_list_contains(const char list[KDOWN_MAX_SUB_LANGS][KDOWN_MAX_SUB_LANG_LEN],
+                                   size_t count, const char *lang) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcasecmp(list[i], lang) == 0) return true;
+    }
+    return false;
+}
+
+static bool sub_lang_list_insert(char list[KDOWN_MAX_SUB_LANGS][KDOWN_MAX_SUB_LANG_LEN],
+                                 size_t *count, const char *lang) {
+    if (sub_lang_list_contains(list, *count, lang)) return false;
+
+    int new_rank = sub_lang_rank(lang);
+    if (*count < KDOWN_MAX_SUB_LANGS) {
+        size_t ins = *count;
+        while (ins > 0 && sub_lang_rank(list[ins - 1]) > new_rank) {
+            memcpy(list[ins], list[ins - 1], KDOWN_MAX_SUB_LANG_LEN);
+            ins--;
+        }
+        snprintf(list[ins], KDOWN_MAX_SUB_LANG_LEN, "%s", lang);
+        (*count)++;
+        return true;
+    }
+
+    /* Full: replace the lowest-priority (last) item if new lang ranks strictly higher */
+    if (*count > 0 && new_rank < sub_lang_rank(list[*count - 1])) {
+        size_t ins = *count - 1;
+        while (ins > 0 && sub_lang_rank(list[ins - 1]) > new_rank) {
+            memcpy(list[ins], list[ins - 1], KDOWN_MAX_SUB_LANG_LEN);
+            ins--;
+        }
+        snprintf(list[ins], KDOWN_MAX_SUB_LANG_LEN, "%s", lang);
+    }
+    return true;
+}
+
+bool ytdlp_candidate_add_sub_lang(kdown_candidate_t *cand, const char *lang, bool is_auto) {
+    if (!cand || is_ignored_sub_lang(lang)) return false;
+    if (strlen(lang) >= KDOWN_MAX_SUB_LANG_LEN) return false;
+
+    if (is_auto) {
+        bool is_new = !sub_lang_list_contains(cand->auto_langs, cand->auto_lang_count, lang);
+        if (sub_lang_list_insert(cand->auto_langs, &cand->auto_lang_count, lang) || is_new) {
+            cand->has_auto_subs = true;
+            if (is_new) cand->auto_total++;
+            return true;
+        }
+    } else {
+        bool is_new = !sub_lang_list_contains(cand->manual_langs, cand->manual_lang_count, lang);
+        if (sub_lang_list_insert(cand->manual_langs, &cand->manual_lang_count, lang) || is_new) {
+            cand->has_manual_subs = true;
+            if (is_new) cand->manual_total++;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sub_scan_reset(ytdlp_sub_scan_t *sc) {
+    if (!sc) return;
+    memset(sc, 0, sizeof(*sc));
+}
+
+static void sub_scan_flush_pending(ytdlp_sub_scan_t *sc, kdown_candidate_t *cand, bool is_nonempty) {
+    if (sc->pending_valid) {
+        if (is_nonempty && cand) {
+            ytdlp_candidate_add_sub_lang(cand, sc->pending_key, sc->is_auto);
+        }
+        sc->pending_valid = false;
+        sc->pending_key[0] = '\0';
+    }
+}
+
+static void sub_scan_start(ytdlp_sub_scan_t *sc, bool is_auto) {
+    sub_scan_reset(sc);
+    sc->active = true;
+    sc->is_auto = is_auto;
+}
+
+/* Streaming, O(1)-memory JSON top-level key scanner for yt-dlp %(subtitles)j /
+ * %(automatic_captions)j lines (handles multi-megabyte YouTube auto-caption JSON
+ * without truncating or allocating). */
+static void sub_scan_feed(ytdlp_sub_scan_t *sc, char ch, kdown_candidate_t *cand) {
+    if (!sc || !sc->active) return;
+
+    if (sc->in_string) {
+        if (sc->escape) {
+            sc->escape = false;
+            if (sc->in_key && !sc->key_overflow) {
+                if (sc->key_len + 1 < KDOWN_MAX_SUB_LANG_LEN) {
+                    sc->key_buf[sc->key_len++] = ch;
+                } else {
+                    sc->key_overflow = true;
+                }
+            }
+            return;
+        }
+        if (ch == '\\') {
+            sc->escape = true;
+            return;
+        }
+        if (ch == '"') {
+            sc->in_string = false;
+            if (sc->in_key) {
+                sc->in_key = false;
+                if (!sc->key_overflow && sc->key_len > 0) {
+                    sc->key_buf[sc->key_len] = '\0';
+                    snprintf(sc->pending_key, sizeof(sc->pending_key), "%s", sc->key_buf);
+                    sc->pending_valid = true;
+                } else {
+                    sc->pending_valid = false;
+                }
+                sc->awaiting_val = true;
+                sc->in_val_arr = false;
+                sc->val_arr_has_elem = false;
+            }
+            return;
+        }
+        if (sc->in_key && !sc->key_overflow) {
+            if (sc->key_len + 1 < KDOWN_MAX_SUB_LANG_LEN) {
+                sc->key_buf[sc->key_len++] = ch;
+            } else {
+                sc->key_overflow = true;
+            }
+        }
+        return;
+    }
+
+    if (sc->awaiting_val && sc->brace_depth == 1 && sc->bracket_depth == 0) {
+        if (ch == ':' || isspace((unsigned char)ch)) return;
+        sc->awaiting_val = false;
+        if (ch == '[') {
+            sc->bracket_depth = 1;
+            sc->in_val_arr = true;
+            sc->val_arr_has_elem = false;
+            return;
+        }
+        if (ch == 'n') {
+            /* null value -> ignore */
+            sub_scan_flush_pending(sc, cand, false);
+            return;
+        }
+        if (ch == '{') {
+            sub_scan_flush_pending(sc, cand, true);
+            sc->brace_depth = 2;
+            return;
+        }
+        if (ch == '"') {
+            sub_scan_flush_pending(sc, cand, true);
+            sc->in_string = true;
+            return;
+        }
+        sub_scan_flush_pending(sc, cand, true);
+        return;
+    }
+
+    if (sc->in_val_arr && sc->brace_depth == 1 && sc->bracket_depth == 1) {
+        if (isspace((unsigned char)ch)) return;
+        if (ch == ']') {
+            sub_scan_flush_pending(sc, cand, sc->val_arr_has_elem);
+            sc->in_val_arr = false;
+            sc->bracket_depth = 0;
+            return;
+        }
+        sc->val_arr_has_elem = true;
+        if (ch == '{') { sc->brace_depth++; return; }
+        if (ch == '[') { sc->bracket_depth++; return; }
+        if (ch == '"') { sc->in_string = true; return; }
+        return;
+    }
+
+    if (ch == '"') {
+        sc->in_string = true;
+        if (sc->brace_depth == 1 && sc->bracket_depth == 0 && sc->expect_key) {
+            sc->in_key = true;
+            sc->key_len = 0;
+            sc->key_overflow = false;
+            sc->expect_key = false;
+        }
+        return;
+    }
+    if (ch == '{') {
+        sc->brace_depth++;
+        if (sc->brace_depth == 1 && sc->bracket_depth == 0) {
+            sc->expect_key = true;
+        }
+        return;
+    }
+    if (ch == '}') {
+        if (sc->brace_depth == 1 && sc->bracket_depth == 0) {
+            sub_scan_flush_pending(sc, cand, false);
+            sc->expect_key = false;
+        }
+        if (sc->brace_depth > 0) sc->brace_depth--;
+        return;
+    }
+    if (ch == '[') {
+        sc->bracket_depth++;
+        return;
+    }
+    if (ch == ']') {
+        if (sc->bracket_depth > 0) sc->bracket_depth--;
+        return;
+    }
+    if (ch == ',' && sc->brace_depth == 1 && sc->bracket_depth == 0) {
+        sub_scan_flush_pending(sc, cand, false);
+        sc->expect_key = true;
+        sc->awaiting_val = false;
+    }
+}
+
+bool ytdlp_parse_subs_line(const char *line, kdown_candidate_t *cand) {
+    if (!line || !cand) return false;
+    bool is_auto = false;
+    const char *payload = NULL;
+    if (strncmp(line, "KDOWN_SUBS\t", 11) == 0) {
+        is_auto = false;
+        payload = line + 11;
+    } else if (strncmp(line, "KDOWN_AUTOSUBS\t", 15) == 0) {
+        is_auto = true;
+        payload = line + 15;
+    } else {
+        return false;
+    }
+
+    ytdlp_sub_scan_t sc;
+    sub_scan_start(&sc, is_auto);
+    for (const char *p = payload; *p && *p != '\n' && *p != '\r'; p++) {
+        sub_scan_feed(&sc, *p, cand);
+    }
+    sub_scan_flush_pending(&sc, cand, false);
+    cand->sub_known = true;
+    return true;
+}
+
+static bool is_cand_webm(const kdown_candidate_t *c) {
+    return c && c->ext[0] && strcasecmp(c->ext, "webm") == 0;
+}
+
+static void add_picker_lang(kdown_picker_info_t *info, const char *lang, bool is_auto) {
+    if (!info || is_ignored_sub_lang(lang)) return;
+    for (size_t i = 0; i < info->sub_lang_count; i++) {
+        if (strcasecmp(info->sub_langs[i], lang) == 0) {
+            if (!is_auto) info->sub_lang_is_auto[i] = false;
+            return;
+        }
+    }
+    info->sub_lang_total++;
+    int new_rank = sub_lang_rank(lang);
+    /* Manual subs always outrank auto-only subs at same rank */
+    if (info->sub_lang_count < KDOWN_MAX_SUB_LANGS) {
+        size_t ins = info->sub_lang_count;
+        while (ins > 0) {
+            bool prev_auto = info->sub_lang_is_auto[ins - 1];
+            int prev_rank = sub_lang_rank(info->sub_langs[ins - 1]);
+            bool move = false;
+            if (!is_auto && prev_auto) move = true;
+            else if (is_auto == prev_auto && prev_rank > new_rank) move = true;
+            if (!move) break;
+            memcpy(info->sub_langs[ins], info->sub_langs[ins - 1], KDOWN_MAX_SUB_LANG_LEN);
+            info->sub_lang_is_auto[ins] = prev_auto;
+            ins--;
+        }
+        snprintf(info->sub_langs[ins], KDOWN_MAX_SUB_LANG_LEN, "%s", lang);
+        info->sub_lang_is_auto[ins] = is_auto;
+        info->sub_lang_count++;
+        return;
+    }
+    /* Replace lowest-priority tail if strictly better */
+    size_t tail = info->sub_lang_count - 1;
+    bool tail_auto = info->sub_lang_is_auto[tail];
+    int tail_rank = sub_lang_rank(info->sub_langs[tail]);
+    if ((!is_auto && tail_auto) || (is_auto == tail_auto && new_rank < tail_rank)) {
+        size_t ins = tail;
+        while (ins > 0) {
+            bool prev_auto = info->sub_lang_is_auto[ins - 1];
+            int prev_rank = sub_lang_rank(info->sub_langs[ins - 1]);
+            bool move = false;
+            if (!is_auto && prev_auto) move = true;
+            else if (is_auto == prev_auto && prev_rank > new_rank) move = true;
+            if (!move) break;
+            memcpy(info->sub_langs[ins], info->sub_langs[ins - 1], KDOWN_MAX_SUB_LANG_LEN);
+            info->sub_lang_is_auto[ins] = prev_auto;
+            ins--;
+        }
+        snprintf(info->sub_langs[ins], KDOWN_MAX_SUB_LANG_LEN, "%s", lang);
+        info->sub_lang_is_auto[ins] = is_auto;
+    }
+}
+
+void ytdlp_compute_picker_info(const kdown_state_t *st, kdown_quality_t q,
+                               kdown_video_fmt_t vfmt, bool has_ffmpeg,
+                               kdown_picker_info_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!st || st->cand_count == 0 || st->picker_kind != DL_KIND_MEDIA) {
+        out->can_meta = has_ffmpeg;
+        out->can_audio_transcode = has_ffmpeg;
+        if (!has_ffmpeg) {
+            out->meta_disabled_reason = "no ffmpeg";
+            out->thumb_disabled_reason = "no ffmpeg";
+        }
+        return;
+    }
+
+    out->total_count = st->cand_count;
     bool any_selected = false;
     for (size_t i = 0; i < st->cand_count; i++) {
         if (st->cands[i].kind == DL_KIND_MEDIA && st->cands[i].selected) {
@@ -481,7 +828,11 @@ int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only) {
 
     int best_h = 0;
     bool saw_audio = false;
-    bool saw_any = false;
+    bool saw_unknown_h = false;
+    bool all_sub_known = true;
+    bool all_thumb_known = true;
+    bool all_webm = true;
+    size_t considered = 0;
 
     for (size_t i = 0; i < st->cand_count; i++) {
         const kdown_candidate_t *c = &st->cands[i];
@@ -492,7 +843,9 @@ int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only) {
             size_t focus = (st->cand_sel < st->cand_count) ? st->cand_sel : 0;
             if (i != focus) continue;
         }
-        saw_any = true;
+        considered++;
+        if (c->selected) out->selected_count++;
+
         int h = c->max_height > 0 ? c->max_height
                                   : parse_height_from_resolution(c->format_summary);
         if (h > 0) {
@@ -500,15 +853,237 @@ int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only) {
         } else if (ytdlp_candidate_is_audio_only(c)) {
             saw_audio = true;
         } else {
-            /* At least one selected candidate has unknown resolution -> show all presets */
-            return 0;
+            saw_unknown_h = true;
+        }
+
+        if (!is_cand_webm(c)) all_webm = false;
+
+        if (!c->sub_known) all_sub_known = false;
+        bool cs = ytdlp_candidate_has_subs(c);
+        if (cs) {
+            out->any_subs = true;
+            out->subs_cand_count++;
+            if (c->has_manual_subs) out->any_manual_subs = true;
+            if (c->has_auto_subs) out->any_auto_subs = true;
+            for (size_t j = 0; j < c->manual_lang_count && j < KDOWN_MAX_SUB_LANGS; j++) {
+                add_picker_lang(out, c->manual_langs[j], false);
+            }
+            for (size_t j = 0; j < c->auto_lang_count && j < KDOWN_MAX_SUB_LANGS; j++) {
+                add_picker_lang(out, c->auto_langs[j], true);
+            }
+        }
+
+        if (!c->thumb_known) all_thumb_known = false;
+        if (c->has_thumbnail) {
+            out->any_thumbnail = true;
+            out->thumb_cand_count++;
         }
     }
 
-    if (!saw_any) return 0;
-    if (best_h > 0) return best_h;
-    if (saw_audio && out_audio_only) *out_audio_only = true;
-    return 0;
+    if (considered > 0) {
+        if (saw_unknown_h) {
+            out->max_height = 0;
+            out->audio_only = false;
+        } else if (best_h > 0) {
+            out->max_height = best_h;
+            out->audio_only = false;
+        } else if (saw_audio) {
+            out->max_height = 0;
+            out->audio_only = true;
+        }
+        out->sub_known = all_sub_known;
+        out->thumb_known = all_thumb_known;
+        out->all_webm = all_webm;
+    }
+
+    bool eff_audio = (q == QUAL_AUDIO);
+    bool eff_webm = (!eff_audio && (vfmt == VID_FMT_WEBM ||
+                                    (vfmt == VID_FMT_AUTO && has_ffmpeg && out->all_webm) ||
+                                    (vfmt == VID_FMT_AUTO && !has_ffmpeg && out->all_webm)));
+    /* Note: for video_fmt==AUTO with all_webm, output container is webm unless remuxed */
+    if (!eff_audio && vfmt != VID_FMT_AUTO && !has_ffmpeg && out->all_webm) {
+        eff_webm = true;
+    }
+
+    /* Effective capabilities */
+    out->can_audio_transcode = has_ffmpeg;
+    out->can_meta = has_ffmpeg;
+    if (!has_ffmpeg) out->meta_disabled_reason = "no ffmpeg";
+
+    if (eff_audio) {
+        out->can_subs = false;
+        out->can_embed_subs = false;
+        out->sub_disabled_reason = "Audio mode";
+    } else if (out->sub_known && !out->any_subs) {
+        out->can_subs = false;
+        out->can_embed_subs = false;
+        out->sub_disabled_reason = "No subtitles";
+    } else {
+        out->can_subs = true;
+        out->can_embed_subs = has_ffmpeg;
+    }
+
+    if (!has_ffmpeg) {
+        out->can_thumb = false;
+        out->thumb_disabled_reason = "no ffmpeg";
+    } else if (out->thumb_known && !out->any_thumbnail) {
+        out->can_thumb = false;
+        out->thumb_disabled_reason = "no thumb";
+    } else if (eff_webm) {
+        out->can_thumb = false;
+        out->thumb_disabled_reason = "WebM";
+    } else {
+        out->can_thumb = true;
+        out->thumb_disabled_reason = NULL;
+    }
+}
+
+void ytdlp_resolve_effective_opts(kdown_quality_t q,
+                                  const kdown_dl_opts_t *opts,
+                                  const kdown_picker_info_t *info,
+                                  bool has_ffmpeg,
+                                  kdown_effective_opts_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!opts) return;
+
+    out->video_fmt = has_ffmpeg ? opts->video_fmt : VID_FMT_AUTO;
+    out->audio_fmt = has_ffmpeg ? opts->audio_fmt : AUD_FMT_ORIG;
+
+    bool eff_audio = (q == QUAL_AUDIO);
+    out->is_webm = (!eff_audio &&
+                    ((has_ffmpeg && opts->video_fmt == VID_FMT_WEBM) ||
+                     (out->video_fmt == VID_FMT_AUTO && info && info->all_webm)));
+
+    /* Subtitles */
+    bool allow_subs = !eff_audio;
+    if (info && !info->can_subs) allow_subs = false;
+    if (allow_subs && opts->sub_mode != SUB_OFF) {
+        if (opts->sub_mode == SUB_EMBED && !has_ffmpeg) {
+            out->sub_mode = SUB_SAVE;
+        } else {
+            out->sub_mode = opts->sub_mode;
+        }
+
+        if (info && info->sub_lang_count > 0) {
+            if (opts->sub_lang[0] && strcasecmp(opts->sub_lang, "all") == 0) {
+                snprintf(out->sub_lang, sizeof(out->sub_lang), "all");
+                snprintf(out->sub_lang_label, sizeof(out->sub_lang_label), "All");
+                out->write_manual = info->any_manual_subs;
+                out->write_auto = info->any_auto_subs;
+            } else {
+                int match = -1;
+                if (opts->sub_lang[0]) {
+                    for (size_t i = 0; i < info->sub_lang_count; i++) {
+                        if (strcasecmp(info->sub_langs[i], opts->sub_lang) == 0) {
+                            match = (int)i;
+                            break;
+                        }
+                    }
+                }
+                if (match < 0) match = 0; /* auto-pick best detected real language */
+                snprintf(out->sub_lang, sizeof(out->sub_lang), "%s", info->sub_langs[match]);
+                snprintf(out->sub_lang_label, sizeof(out->sub_lang_label), "%s", info->sub_langs[match]);
+                out->sub_lang_is_auto = info->sub_lang_is_auto[match];
+                if (out->sub_lang_is_auto) {
+                    out->write_auto = true;
+                    out->write_manual = false;
+                } else {
+                    out->write_manual = true;
+                    /* Also allow auto fallback only if another selected video has auto-only */
+                    out->write_auto = (info->selected_count > 1 && info->any_auto_subs);
+                }
+            }
+        } else {
+            /* Legacy/unknown probe (no lang list yet) */
+            if (opts->sub_lang[0] && strcasecmp(opts->sub_lang, "all") == 0) {
+                snprintf(out->sub_lang, sizeof(out->sub_lang), "all");
+                snprintf(out->sub_lang_label, sizeof(out->sub_lang_label), "All");
+            } else if (opts->sub_lang[0] && !is_ignored_sub_lang(opts->sub_lang)) {
+                snprintf(out->sub_lang, sizeof(out->sub_lang), "%s", opts->sub_lang);
+                snprintf(out->sub_lang_label, sizeof(out->sub_lang_label), "%s", opts->sub_lang);
+            } else {
+                snprintf(out->sub_lang, sizeof(out->sub_lang), "en.*,id.*");
+                out->sub_lang_label[0] = '\0';
+            }
+            out->write_manual = (!info || !info->sub_known || info->any_manual_subs);
+            out->write_auto = (!info || !info->sub_known || info->any_auto_subs);
+        }
+    } else {
+        out->sub_mode = SUB_OFF;
+    }
+
+    out->embed_metadata = opts->embed_metadata && has_ffmpeg;
+    bool thumb_ok = has_ffmpeg && !out->is_webm;
+    if (info && info->thumb_known && !info->any_thumbnail) thumb_ok = false;
+    out->embed_thumbnail = opts->embed_thumbnail && thumb_ok;
+}
+
+void ytdlp_cycle_sub_lang(const kdown_picker_info_t *info,
+                          char *sub_lang, size_t cap) {
+    if (!info || !sub_lang || cap < 4 || info->sub_lang_count == 0) return;
+    if (info->sub_lang_count == 1) {
+        snprintf(sub_lang, cap, "%s", info->sub_langs[0]);
+        return;
+    }
+    /* Cycle: lang[0] -> lang[1] -> ... -> lang[n-1] -> "all" -> lang[0] */
+    if (sub_lang[0] && strcasecmp(sub_lang, "all") == 0) {
+        snprintf(sub_lang, cap, "%s", info->sub_langs[0]);
+        return;
+    }
+    int cur = -1;
+    if (sub_lang[0]) {
+        for (size_t i = 0; i < info->sub_lang_count; i++) {
+            if (strcasecmp(info->sub_langs[i], sub_lang) == 0) {
+                cur = (int)i;
+                break;
+            }
+        }
+    }
+    if (cur < 0) {
+        /* Default was index 0, so advance to index 1 */
+        snprintf(sub_lang, cap, "%s", info->sub_langs[1]);
+    } else if ((size_t)(cur + 1) < info->sub_lang_count) {
+        snprintf(sub_lang, cap, "%s", info->sub_langs[cur + 1]);
+    } else {
+        snprintf(sub_lang, cap, "all");
+    }
+}
+
+void ytdlp_candidate_resolve_sub_lang(const kdown_candidate_t *cand,
+                                      const char *requested,
+                                      char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!cand) return;
+    if (requested && strcasecmp(requested, "all") == 0) {
+        snprintf(out, cap, "all");
+        return;
+    }
+    if (requested && requested[0] && !is_ignored_sub_lang(requested)) {
+        if (!cand->sub_known ||
+            sub_lang_list_contains(cand->manual_langs, cand->manual_lang_count, requested) ||
+            sub_lang_list_contains(cand->auto_langs, cand->auto_lang_count, requested)) {
+            snprintf(out, cap, "%s", requested);
+            return;
+        }
+    }
+    if (cand->manual_lang_count > 0) {
+        snprintf(out, cap, "%s", cand->manual_langs[0]);
+    } else if (cand->auto_lang_count > 0) {
+        snprintf(out, cap, "%s", cand->auto_langs[0]);
+    } else if (!cand->sub_known) {
+        snprintf(out, cap, "en.*,id.*");
+    }
+}
+
+int ytdlp_picker_max_height(const kdown_state_t *st, bool *out_audio_only) {
+    kdown_picker_info_t info;
+    ytdlp_compute_picker_info(st, st ? st->quality : QUAL_BEST,
+                              st ? st->dl_opts.video_fmt : VID_FMT_AUTO,
+                              st ? st->has_ffmpeg : false, &info);
+    if (out_audio_only) *out_audio_only = info.audio_only;
+    return info.max_height;
 }
 
 bool ytdlp_quality_available(kdown_quality_t q, int max_height, bool audio_only) {
@@ -731,26 +1306,30 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     }
 
     /* Fields: title \t webpage_url \t url \t duration_string \t resolution \t id
-     *         [\t height [\t ext [\t fps [\t vcodec [\t filesize]]]]] */
-    char *f[11] = {0};
-    size_t nf = split_tabs(buf, f, 11);
+     *         [\t height [\t ext [\t fps [\t vcodec [\t filesize
+     *         [\t fmt_id [\t thumbnail [\t _type]]]]]]]] */
+    char *f[14] = {0};
+    size_t nf = split_tabs(buf, f, 14);
     if (nf < 2) return false;
 
     memset(out, 0, sizeof(*out));
     out->source = CAND_SRC_YTDLP;
     out->kind = DL_KIND_MEDIA;
 
-    const char *raw_title = f[0];
-    const char *raw_wurl  = (nf > 1) ? f[1] : "";
-    const char *raw_url   = (nf > 2) ? f[2] : "";
-    const char *raw_dur   = (nf > 3) ? f[3] : "";
-    const char *raw_res   = (nf > 4) ? f[4] : "";
-    const char *raw_id    = (nf > 5) ? f[5] : "";
-    const char *raw_h     = (nf > 6) ? f[6] : "";
-    const char *raw_ext   = (nf > 7) ? f[7] : "";
-    const char *raw_fps   = (nf > 8) ? f[8] : "";
-    const char *raw_codec = (nf > 9) ? f[9] : "";
-    const char *raw_size  = (nf > 10) ? f[10] : "";
+    const char *raw_title  = f[0];
+    const char *raw_wurl   = (nf > 1) ? f[1] : "";
+    const char *raw_url    = (nf > 2) ? f[2] : "";
+    const char *raw_dur    = (nf > 3) ? f[3] : "";
+    const char *raw_res    = (nf > 4) ? f[4] : "";
+    const char *raw_id     = (nf > 5) ? f[5] : "";
+    const char *raw_h      = (nf > 6) ? f[6] : "";
+    const char *raw_ext    = (nf > 7) ? f[7] : "";
+    const char *raw_fps    = (nf > 8) ? f[8] : "";
+    const char *raw_codec  = (nf > 9) ? f[9] : "";
+    const char *raw_size   = (nf > 10) ? f[10] : "";
+    const char *raw_fmt_id = (nf > 11) ? f[11] : "";
+    const char *raw_thumb  = (nf > 12) ? f[12] : "";
+    const char *raw_type   = (nf > 13) ? f[13] : "";
 
     const char *chosen_url = NULL;
     if (!is_na_field(raw_wurl) && ytdlp_is_valid_url(raw_wurl)) {
@@ -791,6 +1370,23 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
     normalize_codec_label(raw_codec, out->codec, sizeof(out->codec));
     out->filesize_bytes = parse_filesize_bytes(raw_size);
     format_filesize_str(out->filesize_bytes, out->size_str, sizeof(out->size_str));
+
+    if (nf >= 12) {
+        bool is_flat = (nf > 13 &&
+                        (strcmp(raw_type, "url") == 0 ||
+                         strcmp(raw_type, "playlist") == 0));
+        bool full_info = !is_flat &&
+                         (!is_na_field(raw_fmt_id) ||
+                          (nf > 13 && strcmp(raw_type, "video") == 0));
+        if (full_info) {
+            out->sub_known = true;
+            out->thumb_known = true;
+        }
+        if (nf > 12 && !is_flat && (full_info || !is_na_field(raw_thumb))) {
+            out->thumb_known = true;
+            out->has_thumbnail = (!is_na_field(raw_thumb) && ytdlp_is_valid_url(raw_thumb));
+        }
+    }
     return true;
 }
 
@@ -1067,6 +1663,10 @@ void ytdlp_probe_cancel(ytdlp_probe_t *p) {
     }
     p->active = false;
     p->line_len = 0;
+    p->line_overflow = false;
+    p->last_cand_valid = false;
+    p->last_cand_is_flat = false;
+    sub_scan_reset(&p->sub_scan);
     p->extra_count = 0;
 }
 
@@ -1121,7 +1721,7 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
         }
     }
 
-    char *argv[20];
+    char *argv[24];
     int argc = 0;
     argv[argc++] = "yt-dlp";
     argv[argc++] = "--flat-playlist";
@@ -1135,7 +1735,11 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
         argv[argc++] = proxy_buf;
     }
     argv[argc++] = "--print";
-    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s\t%(height)s\t%(ext)s\t%(fps)s\t%(vcodec)s\t%(filesize,filesize_approx)s";
+    argv[argc++] = "KDOWN_ITEM\t%(title)s\t%(webpage_url)s\t%(url)s\t%(duration_string)s\t%(resolution)s\t%(id)s\t%(height)s\t%(ext)s\t%(fps)s\t%(vcodec)s\t%(filesize,filesize_approx)s\t%(formats.0.format_id)s\t%(thumbnail,thumbnails.-1.url)s\t%(_type)s";
+    argv[argc++] = "--print";
+    argv[argc++] = "KDOWN_SUBS\t%(subtitles)j";
+    argv[argc++] = "--print";
+    argv[argc++] = "KDOWN_AUTOSUBS\t%(automatic_captions)j";
     argv[argc++] = "--";
     argv[argc++] = (char *)url;
     argv[argc] = NULL;
@@ -1150,6 +1754,11 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
     p->pid = pid;
     p->pipe_fd = fd;
     p->line_len = 0;
+    p->line_overflow = false;
+    p->last_cand_valid = false;
+    p->last_cand_is_flat = false;
+    p->last_cand_idx = 0;
+    sub_scan_reset(&p->sub_scan);
     p->active = true;
     st->mode = MODE_PROBING;
     return true;
@@ -1162,6 +1771,20 @@ static void process_probe_line(ytdlp_probe_t *p, kdown_state_t *st, const char *
                           cand.dest_dir, sizeof(cand.dest_dir),
                           cand.rule_label, sizeof(cand.rule_label));
         kdown_state_add_candidate(st, &cand);
+        p->last_cand_valid = false;
+        p->last_cand_is_flat = false;
+        for (size_t i = st->cand_count; i > 0; i--) {
+            if (strcmp(st->cands[i - 1].url, cand.url) == 0) {
+                p->last_cand_valid = true;
+                p->last_cand_idx = i - 1;
+                p->last_cand_is_flat = (!cand.sub_known && !cand.thumb_known);
+                break;
+            }
+        }
+    } else if (p->last_cand_valid && p->last_cand_idx < st->cand_count &&
+               !p->last_cand_is_flat &&
+               ytdlp_parse_subs_line(line, &st->cands[p->last_cand_idx])) {
+        /* Parsed short subs line */
     } else if (strncmp(line, "ERROR:", 6) == 0) {
         trim_copy(line + 6, p->last_err, sizeof(p->last_err));
     }
@@ -1173,7 +1796,7 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
 
     bool changed = false;
     bool eof = false;
-    char rbuf[2048];
+    char rbuf[4096];
 
     for (;;) {
         ssize_t n = read(p->pipe_fd, rbuf, sizeof(rbuf));
@@ -1181,14 +1804,47 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
             for (ssize_t i = 0; i < n; i++) {
                 char c = rbuf[i];
                 if (c == '\n' || c == '\r') {
-                    if (p->line_len > 0) {
-                        p->line_buf[p->line_len] = '\0';
-                        process_probe_line(p, st, p->line_buf);
+                    if (p->sub_scan.active) {
+                        if (p->last_cand_valid && p->last_cand_idx < st->cand_count) {
+                            kdown_candidate_t *target = &st->cands[p->last_cand_idx];
+                            sub_scan_flush_pending(&p->sub_scan, target, false);
+                            if (!p->last_cand_is_flat || ytdlp_candidate_has_subs(target)) {
+                                target->sub_known = true;
+                            }
+                        }
+                        sub_scan_reset(&p->sub_scan);
                         p->line_len = 0;
+                        p->line_overflow = false;
+                        changed = true;
+                    } else if (p->line_len > 0) {
+                        p->line_buf[p->line_len] = '\0';
+                        if (!p->line_overflow) {
+                            process_probe_line(p, st, p->line_buf);
+                        }
+                        p->line_len = 0;
+                        p->line_overflow = false;
                         changed = true;
                     }
-                } else if (p->line_len + 1 < sizeof(p->line_buf)) {
-                    p->line_buf[p->line_len++] = c;
+                } else if (p->sub_scan.active) {
+                    kdown_candidate_t *target =
+                        (p->last_cand_valid && p->last_cand_idx < st->cand_count)
+                        ? &st->cands[p->last_cand_idx] : NULL;
+                    sub_scan_feed(&p->sub_scan, c, target);
+                } else if (!p->line_overflow) {
+                    if (p->line_len + 1 < sizeof(p->line_buf)) {
+                        p->line_buf[p->line_len++] = c;
+                        if (c == '\t' && p->line_len == 11 &&
+                            memcmp(p->line_buf, "KDOWN_SUBS\t", 11) == 0) {
+                            sub_scan_start(&p->sub_scan, false);
+                            p->line_len = 0;
+                        } else if (c == '\t' && p->line_len == 15 &&
+                                   memcmp(p->line_buf, "KDOWN_AUTOSUBS\t", 15) == 0) {
+                            sub_scan_start(&p->sub_scan, true);
+                            p->line_len = 0;
+                        }
+                    } else {
+                        p->line_overflow = true;
+                    }
                 }
             }
         } else if (n == 0) {
@@ -1203,11 +1859,23 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
     }
 
     if (eof) {
-        if (p->line_len > 0) {
+        if (p->sub_scan.active) {
+            if (p->last_cand_valid && p->last_cand_idx < st->cand_count) {
+                kdown_candidate_t *target = &st->cands[p->last_cand_idx];
+                sub_scan_flush_pending(&p->sub_scan, target, false);
+                if (!p->last_cand_is_flat || ytdlp_candidate_has_subs(target)) {
+                    target->sub_known = true;
+                }
+            }
+            sub_scan_reset(&p->sub_scan);
+            p->line_len = 0;
+            p->line_overflow = false;
+        } else if (p->line_len > 0 && !p->line_overflow) {
             p->line_buf[p->line_len] = '\0';
             process_probe_line(p, st, p->line_buf);
             p->line_len = 0;
         }
+        p->line_overflow = false;
 
         close(p->pipe_fd);
         p->pipe_fd = -1;
@@ -1352,7 +2020,13 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
         ok = argv_push(out, "-f") && argv_push(out, fmt);
     }
 
-    if (ok && dl->quality == QUAL_AUDIO) {
+    bool is_audio = (dl->quality == QUAL_AUDIO);
+    bool is_webm = (!is_audio &&
+                    ((has_ffmpeg && opts->video_fmt == VID_FMT_WEBM) ||
+                     (opts->video_fmt == VID_FMT_AUTO && dl->probed_ext[0] &&
+                      strcasecmp(dl->probed_ext, "webm") == 0)));
+
+    if (ok && is_audio) {
         const char *aext = kdown_audio_fmt_ext(opts->audio_fmt);
         if (aext[0] && has_ffmpeg) {
             ok = argv_push(out, "-x") &&
@@ -1367,16 +2041,35 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
         }
     }
 
-    if (ok && opts->sub_mode != SUB_OFF) {
-        ok = argv_push(out, "--write-subs") &&
-             argv_push(out, "--write-auto-subs") &&
-             argv_push(out, "--sub-langs") &&
-             argv_push(out, "en.*,id.*");
+    bool dl_has_subs = dl->has_manual_subs || dl->has_auto_subs;
+    bool allow_subs = (!is_audio && opts->sub_mode != SUB_OFF &&
+                       (!dl->sub_known || dl_has_subs));
+    if (ok && allow_subs) {
+        bool write_manual = !dl->sub_known || dl->has_manual_subs;
+        bool write_auto = !dl->sub_known || dl->has_auto_subs;
+        if (write_manual) ok = ok && argv_push(out, "--write-subs");
+        if (write_auto) ok = ok && argv_push(out, "--write-auto-subs");
+
+        if (opts->sub_lang[0] && strcasecmp(opts->sub_lang, "all") == 0) {
+            snprintf(out->sub_lang_arg, sizeof(out->sub_lang_arg), "all,-live_chat,-danmaku");
+        } else if (opts->sub_lang[0] &&
+                   (strcmp(opts->sub_lang, "en.*,id.*") == 0 ||
+                    !is_ignored_sub_lang(opts->sub_lang))) {
+            snprintf(out->sub_lang_arg, sizeof(out->sub_lang_arg), "%s", opts->sub_lang);
+        } else {
+            snprintf(out->sub_lang_arg, sizeof(out->sub_lang_arg), "en.*,id.*");
+        }
+        ok = ok && argv_push(out, "--sub-langs") && argv_push(out, out->sub_lang_arg);
+
         if (ok && has_ffmpeg) {
             if (opts->sub_mode == SUB_SAVE) {
                 ok = argv_push(out, "--convert-subs") && argv_push(out, "srt");
             } else if (opts->sub_mode == SUB_EMBED) {
-                ok = argv_push(out, "--embed-subs");
+                if (is_webm) {
+                    /* WebM only embeds WebVTT reliably; never force --convert-subs srt */
+                    ok = argv_push(out, "--sub-format") && argv_push(out, "vtt/best");
+                }
+                ok = ok && argv_push(out, "--embed-subs");
             }
         }
     }
@@ -1384,7 +2077,8 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
     if (ok && opts->embed_metadata && has_ffmpeg) {
         ok = argv_push(out, "--embed-metadata");
     }
-    if (ok && opts->embed_thumbnail && has_ffmpeg) {
+    bool thumb_allowed = has_ffmpeg && !is_webm && (!dl->thumb_known || dl->has_thumbnail);
+    if (ok && opts->embed_thumbnail && thumb_allowed) {
         ok = argv_push(out, "--embed-thumbnail");
     }
     if (ok && use_proxy && proxy_url && proxy_url[0]) {

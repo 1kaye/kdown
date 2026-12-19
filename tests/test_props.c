@@ -249,6 +249,68 @@ static void prop_fuzz_ytdlp(void) {
         ytdlp_parse_progress_line(buf, &dl);
         assert(isfinite(dl.percent));
         assert(dl.percent >= 0.0f && dl.percent <= 100.0f);
+
+        /* Fuzz subtitle JSON scanner & effective-opts invariants */
+        kdown_candidate_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.kind = DL_KIND_MEDIA;
+        char sbuf[300];
+        if (rng_u32(2) == 0) {
+            snprintf(sbuf, sizeof(sbuf), "KDOWN_SUBS\t%s", buf);
+        } else {
+            snprintf(sbuf, sizeof(sbuf), "KDOWN_AUTOSUBS\t%s", buf);
+        }
+        if (ytdlp_parse_subs_line(sbuf, &sc)) {
+            assert(sc.sub_known);
+            assert(sc.manual_lang_count <= KDOWN_MAX_SUB_LANGS);
+            assert(sc.auto_lang_count <= KDOWN_MAX_SUB_LANGS);
+            for (size_t k = 0; k < sc.manual_lang_count; k++) {
+                assert(sc.manual_langs[k][0] != '\0');
+                assert(sc.manual_langs[k][0] != '-');
+                assert(strncasecmp(sc.manual_langs[k], "live_chat", 9) != 0);
+                assert(strcasecmp(sc.manual_langs[k], "danmaku") != 0);
+            }
+            for (size_t k = 0; k < sc.auto_lang_count; k++) {
+                assert(sc.auto_langs[k][0] != '\0');
+                assert(sc.auto_langs[k][0] != '-');
+                assert(strncasecmp(sc.auto_langs[k], "live_chat", 9) != 0);
+                assert(strcasecmp(sc.auto_langs[k], "danmaku") != 0);
+            }
+        }
+        kdown_state_t pst;
+        kdown_state_init(&pst);
+        snprintf(sc.url, sizeof(sc.url), "https://example.com/v");
+        sc.selected = true;
+        sc.thumb_known = (rng_u32(2) == 1);
+        sc.has_thumbnail = (rng_u32(2) == 1);
+        if (rng_u32(3) == 0) snprintf(sc.ext, sizeof(sc.ext), "webm");
+        pst.picker_kind = DL_KIND_MEDIA;
+        kdown_state_add_candidate(&pst, &sc);
+        kdown_quality_t pq = (kdown_quality_t)rng_u32(QUAL_COUNT);
+        bool pff = (rng_u32(2) == 1);
+        kdown_dl_opts_t popts;
+        kdown_dl_opts_default(&popts);
+        popts.video_fmt = (kdown_video_fmt_t)rng_u32(VID_FMT_COUNT);
+        popts.audio_fmt = (kdown_audio_fmt_t)rng_u32(AUD_FMT_COUNT);
+        popts.sub_mode = (kdown_sub_mode_t)rng_u32(SUB_COUNT);
+        popts.embed_metadata = (rng_u32(2) == 1);
+        popts.embed_thumbnail = (rng_u32(2) == 1);
+        kdown_picker_info_t pinfo;
+        kdown_effective_opts_t peff;
+        ytdlp_compute_picker_info(&pst, pq, popts.video_fmt, pff, &pinfo);
+        ytdlp_resolve_effective_opts(pq, &popts, &pinfo, pff, &peff);
+        if (pq == QUAL_AUDIO) assert(peff.sub_mode == SUB_OFF);
+        if (pinfo.sub_known && !pinfo.any_subs) assert(peff.sub_mode == SUB_OFF);
+        if (!pff) {
+            assert(!peff.embed_metadata);
+            assert(!peff.embed_thumbnail);
+            assert(peff.audio_fmt == AUD_FMT_ORIG);
+            assert(peff.video_fmt == VID_FMT_AUTO);
+            assert(peff.sub_mode != SUB_EMBED);
+        }
+        if (peff.is_webm) assert(!peff.embed_thumbnail);
+        if (pinfo.thumb_known && !pinfo.any_thumbnail) assert(!peff.embed_thumbnail);
+        kdown_state_free(&pst);
     }
 }
 
@@ -428,6 +490,14 @@ static void prop_fuzz_ui(void) {
         snprintf(c.duration, sizeof(c.duration), "0%d:30", i);
         c.selected = (i & 1) != 0;
         c.kind = (i & 1) ? DL_KIND_FILE : DL_KIND_MEDIA;
+        c.sub_known = (i % 3 != 0);
+        c.thumb_known = (i % 3 != 1);
+        c.has_thumbnail = (i % 2 == 0);
+        if (i == 0) {
+            c.sub_known = true;
+            ytdlp_candidate_add_sub_lang(&c, "en", false);
+            ytdlp_candidate_add_sub_lang(&c, "id", true);
+        }
         kdown_state_add_candidate(&st, &c);
 
         kdown_dl_t *dl = (i & 1)
@@ -484,6 +554,9 @@ static void prop_fuzz_ui(void) {
             }
             if (hit.kind == HIT_SUB_MODE_PILL) {
                 assert(hit.index >= 0 && hit.index < SUB_COUNT);
+            }
+            if (hit.kind == HIT_SUB_LANG_BTN) {
+                assert(st.picker_kind == DL_KIND_MEDIA);
             }
             if (hit.kind == HIT_CAND_ROW) {
                 assert(hit.index >= 0 && (size_t)hit.index < st.cand_count);
