@@ -13,8 +13,8 @@ KBIT_TEST_LIBS := $(KBIT_LIB) -lm
 else
 KBIT_CFLAGS    := $(shell pkg-config --cflags kbit)
 KBIT_LIB       :=
-KBIT_APP_LIBS  := $(shell pkg-config --static --libs kbit)
-KBIT_TEST_LIBS := $(shell pkg-config --libs kbit)
+KBIT_APP_LIBS  := $(shell pkg-config --libs kbit)
+KBIT_TEST_LIBS := $(shell pkg-config --libs-only-L kbit) -lkbit -lm
 endif
 
 CFLAGS     ?= -O3 -pipe

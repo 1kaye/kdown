@@ -18,9 +18,9 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#include <xkbcommon/xkbcommon-keysyms.h>
 
 #define KDOWN_VERSION "0.2.0"
+#define KDOWN_KEY_F2  0xFFBFu
 
 typedef enum {
     PICK_NONE = 0,
@@ -1035,15 +1035,15 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
         return;
     }
 
-    if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+    if ((mods & KBIT_MOD_CTRL) && (sym == 'q' || sym == 'Q')) {
         kbit_loop_quit(&app->loop);
         return;
     }
-    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_q) {
+    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == 'q') {
         kbit_loop_quit(&app->loop);
         return;
     }
-    if ((mods & KBIT_MOD_CTRL) && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
+    if ((mods & KBIT_MOD_CTRL) && (sym == 'v' || sym == 'V')) {
         char clip[4096];
         size_t clen = 0;
         if (kbit_wl_clipboard_read(app->wl, clip, sizeof(clip), &clen)) {
@@ -1058,7 +1058,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
         }
         return;
     }
-    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == XKB_KEY_s) {
+    if (!(mods & (KBIT_MOD_CTRL | KBIT_MOD_ALT | KBIT_MOD_LOGO)) && sym == 's') {
         toggle_settings_mode(app);
         return;
     }
@@ -1066,13 +1066,13 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
     if (st->mode == MODE_SETTINGS) {
         size_t total = kdown_settings_row_count(st);
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_SETTINGS);
-        if (sym == XKB_KEY_Escape) {
+        if (sym == KBIT_KEY_ESCAPE) {
             st->mode = MODE_DOWNLOADS;
             update_title(app);
             mark_dirty(app);
             return;
         }
-        if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+        if (sym == KBIT_KEY_DOWN || sym == 'j') {
             if (total > 0 && st->settings_sel + 1 < total) {
                 st->settings_sel++;
                 clamp_scroll(total, st->settings_sel, &st->settings_scroll, vis);
@@ -1081,7 +1081,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             }
             return;
         }
-        if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+        if (sym == KBIT_KEY_UP || sym == 'k') {
             if (st->settings_sel > 0) {
                 st->settings_sel--;
                 clamp_scroll(total, st->settings_sel, &st->settings_scroll, vis);
@@ -1090,7 +1090,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             }
             return;
         }
-        if (sym == XKB_KEY_Left || sym == XKB_KEY_h) {
+        if (sym == KBIT_KEY_LEFT || sym == 'h') {
             if (st->settings_sel == SET_ROW_PRIV_MODE) {
                 st->settings.privacy.mode =
                     (kdown_privacy_mode_t)((st->settings.privacy.mode + PRIV_COUNT - 1) % PRIV_COUNT);
@@ -1100,7 +1100,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             }
             return;
         }
-        if (sym == XKB_KEY_Right || sym == XKB_KEY_l) {
+        if (sym == KBIT_KEY_RIGHT || sym == 'l') {
             if (st->settings_sel == SET_ROW_PRIV_MODE) {
                 st->settings.privacy.mode =
                     (kdown_privacy_mode_t)((st->settings.privacy.mode + 1) % PRIV_COUNT);
@@ -1110,19 +1110,19 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             }
             return;
         }
-        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
+        if (sym == KBIT_KEY_RETURN || sym == KBIT_KEY_KP_ENTER || sym == KBIT_KEY_SPACE) {
             activate_settings_row(app, st->settings_sel, false);
             return;
         }
-        if (sym == XKB_KEY_e) {
+        if (sym == 'e') {
             activate_settings_row(app, st->settings_sel, true);
             return;
         }
-        if (sym == XKB_KEY_a) {
+        if (sym == 'a') {
             begin_edit(app, EDIT_SET_NEW_EXT, 0, "Extension (e.g. .iso, .pdf):", "");
             return;
         }
-        if (sym == XKB_KEY_x || sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) {
+        if (sym == 'x' || sym == KBIT_KEY_DELETE || sym == KBIT_KEY_BACKSPACE) {
             if (st->settings_sel >= SET_ROW_EXT_BASE &&
                 st->settings_sel < SET_ROW_EXT_BASE + st->settings.ext_rule_count) {
                 delete_settings_ext_rule(app, st->settings_sel - SET_ROW_EXT_BASE);
@@ -1133,7 +1133,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
     }
 
     if (st->mode == MODE_PROBING) {
-        if (sym == XKB_KEY_Escape) {
+        if (sym == KBIT_KEY_ESCAPE) {
             app->pending_probe = false;
             ytdlp_probe_cancel(&app->probe);
             st->mode = MODE_DOWNLOADS;
@@ -1146,35 +1146,35 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
 
     if (st->mode == MODE_PICKER) {
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER);
-        if (sym == XKB_KEY_Escape) {
+        if (sym == KBIT_KEY_ESCAPE) {
             kdown_state_clear_candidates(st);
             st->mode = MODE_DOWNLOADS;
             update_title(app);
             mark_dirty(app);
             return;
         }
-        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        if (sym == KBIT_KEY_RETURN || sym == KBIT_KEY_KP_ENTER) {
             start_selected_downloads(app);
             return;
         }
         if (st->cand_count > 0 &&
-            (sym == XKB_KEY_n || sym == XKB_KEY_N ||
-             sym == XKB_KEY_r || sym == XKB_KEY_R ||
-             sym == XKB_KEY_F2)) {
+            (sym == 'n' || sym == 'N' ||
+             sym == 'r' || sym == 'R' ||
+             sym == KDOWN_KEY_F2)) {
             begin_filename_edit(app);
             return;
         }
-        if (sym == XKB_KEY_d || sym == XKB_KEY_D) {
+        if (sym == 'd' || sym == 'D') {
             const char *cur = st->picker_dest_override[0]
                               ? st->picker_dest_override
                               : (st->cand_count > 0 && st->cands[0].dest_dir[0]
                                      ? st->cands[0].dest_dir : st->download_dir);
             trigger_folder_select(app, PICK_PICKER_OVERRIDE, EDIT_PICKER_DIR, 0,
-                                  cur, "Destination folder:", sym == XKB_KEY_D);
+                                  cur, "Destination folder:", sym == 'D');
             return;
         }
         if (st->picker_kind == DL_KIND_MEDIA) {
-            if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+            if (sym == KBIT_KEY_DOWN || sym == 'j') {
                 if (st->cand_count > 0 && st->cand_sel + 1 < st->cand_count) {
                     st->cand_sel++;
                     clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
@@ -1183,7 +1183,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 }
                 return;
             }
-            if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+            if (sym == KBIT_KEY_UP || sym == 'k') {
                 if (st->cand_sel > 0) {
                     st->cand_sel--;
                     clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
@@ -1192,7 +1192,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 }
                 return;
             }
-            if (sym == XKB_KEY_space) {
+            if (sym == KBIT_KEY_SPACE) {
                 if (st->cand_sel < st->cand_count) {
                     st->cands[st->cand_sel].selected = !st->cands[st->cand_sel].selected;
                     refresh_picker_media_destinations(app);
@@ -1200,26 +1200,26 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 }
                 return;
             }
-            if (sym == XKB_KEY_a) {
+            if (sym == 'a') {
                 bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
                 for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
                 refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_Left || sym == XKB_KEY_h) {
+            if (sym == KBIT_KEY_LEFT || sym == 'h') {
                 cycle_picker_quality(st, -1);
                 refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_Right || sym == XKB_KEY_l || sym == XKB_KEY_Tab) {
+            if (sym == KBIT_KEY_RIGHT || sym == 'l' || sym == KBIT_KEY_TAB) {
                 cycle_picker_quality(st, 1);
                 refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_f || sym == XKB_KEY_F) {
+            if (sym == 'f' || sym == 'F') {
                 if (!app->has_ffmpeg) {
                     set_status(app, "Format conversion requires ffmpeg", 2500);
                     return;
@@ -1234,7 +1234,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_c || sym == XKB_KEY_C) {
+            if (sym == 'c' || sym == 'C') {
                 kdown_picker_info_t pinfo;
                 ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
                                           app->has_ffmpeg, &pinfo);
@@ -1250,7 +1250,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_g || sym == XKB_KEY_G) {
+            if (sym == 'g' || sym == 'G') {
                 kdown_picker_info_t pinfo;
                 ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
                                           app->has_ffmpeg, &pinfo);
@@ -1261,7 +1261,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 }
                 return;
             }
-            if (sym == XKB_KEY_m || sym == XKB_KEY_M) {
+            if (sym == 'm' || sym == 'M') {
                 if (!app->has_ffmpeg) {
                     set_status(app, "Metadata embedding requires ffmpeg", 2500);
                     return;
@@ -1270,7 +1270,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
                 return;
             }
-            if (sym == XKB_KEY_t || sym == XKB_KEY_T) {
+            if (sym == 't' || sym == 'T') {
                 kdown_picker_info_t pinfo;
                 ytdlp_compute_picker_info(st, st->quality, st->dl_opts.video_fmt,
                                           app->has_ffmpeg, &pinfo);
@@ -1284,8 +1284,8 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
                 return;
             }
-            if (sym >= XKB_KEY_1 && sym <= XKB_KEY_7) {
-                if (select_picker_quality_slot(st, (int)(sym - XKB_KEY_1))) {
+            if (sym >= '1' && sym <= '7') {
+                if (select_picker_quality_slot(st, (int)(sym - '1'))) {
                     refresh_picker_media_destinations(app);
                     mark_dirty(app);
                 }
@@ -1297,21 +1297,21 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
 
     /* MODE_DOWNLOADS */
     int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS);
-    if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+    if (sym == KBIT_KEY_DOWN || sym == 'j') {
         if (st->dl_count > 0 && st->dl_sel + 1 < st->dl_count) {
             st->dl_sel++;
             clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
                             &st->dl_scroll_px, 58 * app->ui_scale, vis);
             mark_dirty(app);
         }
-    } else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+    } else if (sym == KBIT_KEY_UP || sym == 'k') {
         if (st->dl_sel > 0) {
             st->dl_sel--;
             clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
                             &st->dl_scroll_px, 58 * app->ui_scale, vis);
             mark_dirty(app);
         }
-    } else if (sym == XKB_KEY_c || sym == XKB_KEY_x) {
+    } else if (sym == 'c' || sym == 'x') {
         if (st->dl_sel < st->dl_count) {
             kdown_dl_t *dl = &st->dls[st->dl_sel];
             if (dl->status == DL_RUNNING || dl->status == DL_QUEUED) {
@@ -1327,7 +1327,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
             }
         }
-    } else if (sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) {
+    } else if (sym == KBIT_KEY_DELETE || sym == KBIT_KEY_BACKSPACE) {
         if (st->dl_sel < st->dl_count) {
             kdown_state_remove_download(st, st->dl_sel);
             clamp_scroll_px(st->dl_count, st->dl_sel, &st->dl_scroll,
@@ -1337,7 +1337,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             update_title(app);
             mark_dirty(app);
         }
-    } else if (sym == XKB_KEY_r) {
+    } else if (sym == 'r') {
         if (st->dl_sel < st->dl_count) {
             kdown_dl_t *dl = &st->dls[st->dl_sel];
             if (dl->status == DL_ERROR || dl->status == DL_CANCELLED) {
@@ -1351,7 +1351,7 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 mark_dirty(app);
             }
         }
-    } else if (sym == XKB_KEY_C) {
+    } else if (sym == 'C') {
         size_t i = 0;
         while (i < st->dl_count) {
             if (st->dls[i].status == DL_DONE ||
@@ -1427,6 +1427,18 @@ static void on_drop(void *user, const char *data, size_t len) {
 static void on_close(void *user) {
     kdown_app_t *app = (kdown_app_t *)user;
     kbit_loop_quit(&app->loop);
+}
+
+static void on_text_preedit(void *user, const char *utf8, int c0, int c1) {
+    kdown_app_t *app = (kdown_app_t *)user;
+    kbit_ui_ime_preedit(&app->ui, utf8, c0, c1);
+    mark_dirty(app);
+}
+
+static void on_text_commit(void *user, const char *utf8) {
+    kdown_app_t *app = (kdown_app_t *)user;
+    kbit_ui_ime_commit(&app->ui, utf8);
+    mark_dirty(app);
 }
 
 /* ---- Watched Event-Loop File Descriptor Callbacks ---- */
@@ -1770,6 +1782,8 @@ int main(int argc, char **argv) {
         .on_resize = on_resize,
         .on_drop = on_drop,
         .on_close = on_close,
+        .on_text_commit = on_text_commit,
+        .on_text_preedit = on_text_preedit,
     };
 
     app.wl = kbit_wl_create(&wcfg, &wcbs, &app);
