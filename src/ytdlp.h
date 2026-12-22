@@ -38,6 +38,7 @@ typedef struct {
     char last_err[KDOWN_MAX_TITLE];
     char extra_urls[KDOWN_MAX_EXTRA_MEDIA][KDOWN_MAX_URL];
     size_t extra_count;
+    bool cand_is_gif[KDOWN_MAX_CANDIDATES];
     bool active;
 } ytdlp_probe_t;
 
@@ -53,6 +54,7 @@ bool ytdlp_has_binary(const char *name);
 const char *ytdlp_format_for_quality(kdown_quality_t q, bool has_ffmpeg);
 int ytdlp_quality_max_height(kdown_quality_t q);
 bool ytdlp_candidate_is_audio_only(const kdown_candidate_t *cand);
+bool ytdlp_candidate_is_gif(const kdown_candidate_t *cand);
 bool ytdlp_candidate_has_subs(const kdown_candidate_t *cand);
 bool ytdlp_candidate_add_sub_lang(kdown_candidate_t *cand, const char *lang, bool is_auto);
 bool ytdlp_parse_subs_line(const char *line, kdown_candidate_t *cand);

@@ -29,6 +29,15 @@ void rules_split_filename_ext(const kdown_settings_t *settings, const char *file
  * Returns CAT_DEFAULT if no category matches. */
 kdown_cat_t rules_match_builtin_cat(const char *filename);
 
+/* Return true if filename/url refers to a direct image file (including ?format=gif etc.).
+ * Writes normalized lowercase extension without dot into out_ext if non-NULL. */
+bool rules_is_image_ref(const char *filename, const char *url,
+                        char *out_ext, size_t out_ext_cap);
+
+/* Return true if URL is a GIF or GIF-like pseudo-video (.gif, .gifv, ?format=gif,
+ * Tenor, Giphy, Gfycat, or twimg.com/tweet_video/). */
+bool rules_is_gif_url(const char *url);
+
 /* Auto-detect DL_KIND_FILE vs DL_KIND_MEDIA from hint ("file"|"media"|"auto"),
  * filename, URL, and user custom rules. */
 kdown_dl_kind_t rules_detect_kind(const kdown_settings_t *settings,
@@ -41,6 +50,7 @@ kdown_dl_kind_t rules_detect_kind(const kdown_settings_t *settings,
  *   2. Longest suffix match in built-in category tables -> settings->cat_dirs[cat]
  *   3. Fallback settings->cat_dirs[CAT_DEFAULT]
  * For DL_KIND_MEDIA:
+ *   image/GIF refs -> matching custom ext rule or CAT_IMAGES (~/Pictures),
  *   QUAL_AUDIO -> CAT_AUDIO (~/Music), otherwise -> CAT_VIDEO (~/Videos). */
 void rules_resolve_dir(const kdown_settings_t *settings,
                        kdown_dl_kind_t kind, kdown_quality_t quality,

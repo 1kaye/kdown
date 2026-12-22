@@ -154,13 +154,24 @@ kdown_dl_t *kdown_state_add_download(kdown_state_t *st, const char *url,
     if (dest_dir && *dest_dir) {
         snprintf(dl->dest_dir, sizeof(dl->dest_dir), "%s", dest_dir);
     } else {
-        rules_resolve_dir(&st->settings, DL_KIND_MEDIA, dl->quality, NULL, url,
+        const char *fname_hint = (title && *title && rules_is_image_ref(title, NULL, NULL, 0))
+                                 ? title : NULL;
+        rules_resolve_dir(&st->settings, DL_KIND_MEDIA, dl->quality, fname_hint, url,
                           dl->dest_dir, sizeof(dl->dest_dir),
                           dl->rule_label, sizeof(dl->rule_label));
     }
     if (!dl->rule_label[0]) {
-        snprintf(dl->rule_label, sizeof(dl->rule_label), "%s",
-                 dl->quality == QUAL_AUDIO ? "Audio" : "Video");
+        const char *fname_hint = (title && *title && rules_is_image_ref(title, NULL, NULL, 0))
+                                 ? title : NULL;
+        if (rules_is_image_ref(fname_hint, url, NULL, 0) || rules_is_gif_url(url)) {
+            char unused_dir[KDOWN_MAX_PATH];
+            rules_resolve_dir(&st->settings, DL_KIND_MEDIA, dl->quality, fname_hint, url,
+                              unused_dir, sizeof(unused_dir),
+                              dl->rule_label, sizeof(dl->rule_label));
+        } else {
+            snprintf(dl->rule_label, sizeof(dl->rule_label), "%s",
+                     dl->quality == QUAL_AUDIO ? "Audio" : "Video");
+        }
     }
     return dl;
 }
@@ -367,6 +378,17 @@ static bool is_known_video_ext(const char *ext) {
     return false;
 }
 
+static bool is_known_image_ext(const char *ext) {
+    static const char *const k_image_exts[] = {
+        "gif", "png", "jpg", "jpeg", "webp", "svg", "avif", "bmp", "tiff", "ico"
+    };
+    if (!ext || !*ext) return false;
+    for (size_t i = 0; i < sizeof(k_image_exts) / sizeof(k_image_exts[0]); i++) {
+        if (strcasecmp(ext, k_image_exts[i]) == 0) return true;
+    }
+    return false;
+}
+
 static bool normalize_media_ext(const char *raw, char *out, size_t cap) {
     if (out && cap > 0) out[0] = '\0';
     if (!raw || !out || cap < 2) return false;
@@ -380,7 +402,7 @@ static bool normalize_media_ext(const char *raw, char *out, size_t cap) {
         strcmp(norm, "unknown_video") == 0 || strcmp(norm, "mhtml") == 0) {
         return false;
     }
-    if (!is_known_video_ext(norm) && !is_known_audio_ext(norm)) {
+    if (!is_known_video_ext(norm) && !is_known_audio_ext(norm) && !is_known_image_ext(norm)) {
         return false;
     }
     snprintf(out, cap, "%s", norm);
@@ -464,6 +486,14 @@ bool ytdlp_candidate_is_audio_only(const kdown_candidate_t *cand) {
     if (cand->ext[0] && is_known_audio_ext(cand->ext)) {
         return true;
     }
+    return false;
+}
+
+bool ytdlp_candidate_is_gif(const kdown_candidate_t *cand) {
+    if (!cand) return false;
+    if (cand->ext[0] && is_known_image_ext(cand->ext)) return true;
+    if (rules_is_image_ref(cand->filename, cand->url, NULL, 0)) return true;
+    if (rules_is_gif_url(cand->url)) return true;
     return false;
 }
 
@@ -1110,7 +1140,19 @@ void ytdlp_candidate_rename_suffix_ex(const kdown_candidate_t *cand,
     out_ext[0] = '\0';
     if (!cand || cand->kind != DL_KIND_MEDIA) return;
 
-    /* Explicit audio format or video container always determines the real output suffix */
+    char norm[KDOWN_MAX_EXT];
+    norm[0] = '\0';
+    bool from_url = false;
+    if (!normalize_media_ext(cand->ext, norm, sizeof(norm))) {
+        if (extract_url_media_ext(cand->url, norm, sizeof(norm))) {
+            from_url = true;
+        }
+    }
+    if (norm[0] && is_known_image_ext(norm)) {
+        snprintf(out_ext, out_cap, ".%s", norm);
+        return;
+    }
+
     if (opts) {
         if (q == QUAL_AUDIO) {
             const char *aext = kdown_audio_fmt_ext(opts->audio_fmt);
@@ -1127,14 +1169,6 @@ void ytdlp_candidate_rename_suffix_ex(const kdown_candidate_t *cand,
         }
     }
 
-    char norm[KDOWN_MAX_EXT];
-    norm[0] = '\0';
-    bool from_url = false;
-    if (!normalize_media_ext(cand->ext, norm, sizeof(norm))) {
-        if (extract_url_media_ext(cand->url, norm, sizeof(norm))) {
-            from_url = true;
-        }
-    }
     if (!norm[0]) return;
 
     bool audio_only = ytdlp_candidate_is_audio_only(cand);
@@ -1364,7 +1398,9 @@ bool ytdlp_parse_probe_line(const char *line, const char *fallback_url,
         out->max_height = parse_height_from_resolution(out->format_summary);
     }
     if (!normalize_media_ext(raw_ext, out->ext, sizeof(out->ext))) {
-        extract_url_media_ext(out->url, out->ext, sizeof(out->ext));
+        if (!extract_url_media_ext(out->url, out->ext, sizeof(out->ext))) {
+            extract_url_media_ext(raw_url, out->ext, sizeof(out->ext));
+        }
     }
     out->fps = parse_fps_int(raw_fps);
     normalize_codec_label(raw_codec, out->codec, sizeof(out->codec));
@@ -1714,8 +1750,13 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
 
     p->extra_count = 0;
     p->last_err[0] = '\0';
+    memset(p->cand_is_gif, 0, sizeof(p->cand_is_gif));
     for (size_t i = 0; i < extra_count && p->extra_count < KDOWN_MAX_EXTRA_MEDIA; i++) {
         if (extra_media && extra_media[i] && ytdlp_is_valid_url(extra_media[i])) {
+            if (rules_is_image_ref(NULL, extra_media[i], NULL, 0) ||
+                rules_is_gif_url(extra_media[i])) {
+                continue;
+            }
             snprintf(p->extra_urls[p->extra_count], KDOWN_MAX_URL, "%s", extra_media[i]);
             p->extra_count++;
         }
@@ -1764,12 +1805,54 @@ bool ytdlp_probe_start(ytdlp_probe_t *p, kdown_state_t *st,
     return true;
 }
 
+static bool probe_line_raw_url_is_gif(const char *line) {
+    if (!line || strncmp(line, "KDOWN_ITEM\t", 11) != 0) return false;
+    char buf[4096];
+    snprintf(buf, sizeof(buf), "%s", line + 11);
+    size_t blen = strlen(buf);
+    while (blen > 0 && (buf[blen - 1] == '\n' || buf[blen - 1] == '\r')) {
+        buf[--blen] = '\0';
+    }
+    char *f[8] = {0};
+    size_t nf = split_tabs(buf, f, 8);
+    if (nf > 2 && !is_na_field(f[2]) &&
+        (rules_is_image_ref(NULL, f[2], NULL, 0) || rules_is_gif_url(f[2]))) {
+        return true;
+    }
+    if (nf > 7 && !is_na_field(f[7]) && is_known_image_ext(f[7])) {
+        return true;
+    }
+    return false;
+}
+
+static void resolve_cand_dir(const kdown_settings_t *settings,
+                             const kdown_candidate_t *cand,
+                             bool force_gif,
+                             kdown_quality_t quality,
+                             char *out_dir, size_t out_dir_cap,
+                             char *out_label, size_t out_label_cap) {
+    char synth[KDOWN_MAX_TITLE];
+    const char *fname = cand->filename[0] ? cand->filename : NULL;
+    if (!fname) {
+        if (is_known_image_ext(cand->ext)) {
+            snprintf(synth, sizeof(synth), "image.%s", cand->ext);
+            fname = synth;
+        } else if (force_gif) {
+            snprintf(synth, sizeof(synth), "image.gif");
+            fname = synth;
+        }
+    }
+    rules_resolve_dir(settings, cand->kind, quality, fname, cand->url,
+                      out_dir, out_dir_cap, out_label, out_label_cap);
+}
+
 static void process_probe_line(ytdlp_probe_t *p, kdown_state_t *st, const char *line) {
     kdown_candidate_t cand;
     if (ytdlp_parse_probe_line(line, st->probe_url, &cand)) {
-        rules_resolve_dir(&st->settings, DL_KIND_MEDIA, st->quality, NULL, cand.url,
-                          cand.dest_dir, sizeof(cand.dest_dir),
-                          cand.rule_label, sizeof(cand.rule_label));
+        bool is_gif = ytdlp_candidate_is_gif(&cand) || probe_line_raw_url_is_gif(line);
+        resolve_cand_dir(&st->settings, &cand, is_gif, st->quality,
+                         cand.dest_dir, sizeof(cand.dest_dir),
+                         cand.rule_label, sizeof(cand.rule_label));
         kdown_state_add_candidate(st, &cand);
         p->last_cand_valid = false;
         p->last_cand_is_flat = false;
@@ -1778,6 +1861,9 @@ static void process_probe_line(ytdlp_probe_t *p, kdown_state_t *st, const char *
                 p->last_cand_valid = true;
                 p->last_cand_idx = i - 1;
                 p->last_cand_is_flat = (!cand.sub_known && !cand.thumb_known);
+                if (i - 1 < KDOWN_MAX_CANDIDATES) {
+                    p->cand_is_gif[i - 1] = is_gif;
+                }
                 break;
             }
         }
@@ -1889,8 +1975,11 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
         }
         p->active = false;
 
-        /* Merge extra DOM media URLs sent by Firefox extension */
         for (size_t i = 0; i < p->extra_count; i++) {
+            if (rules_is_image_ref(NULL, p->extra_urls[i], NULL, 0) ||
+                rules_is_gif_url(p->extra_urls[i])) {
+                continue;
+            }
             kdown_candidate_t dom;
             memset(&dom, 0, sizeof(dom));
             snprintf(dom.url, sizeof(dom.url), "%s", p->extra_urls[i]);
@@ -1899,10 +1988,32 @@ bool ytdlp_probe_poll(ytdlp_probe_t *p, kdown_state_t *st, bool *finished) {
             extract_url_media_ext(dom.url, dom.ext, sizeof(dom.ext));
             dom.source = CAND_SRC_DOM;
             dom.kind = DL_KIND_MEDIA;
-            rules_resolve_dir(&st->settings, DL_KIND_MEDIA, st->quality, NULL, dom.url,
-                              dom.dest_dir, sizeof(dom.dest_dir),
-                              dom.rule_label, sizeof(dom.rule_label));
+            resolve_cand_dir(&st->settings, &dom, false, st->quality,
+                             dom.dest_dir, sizeof(dom.dest_dir),
+                             dom.rule_label, sizeof(dom.rule_label));
             kdown_state_add_candidate(st, &dom);
+        }
+
+        size_t real_videos = 0;
+        size_t gif_cands = 0;
+        for (size_t i = 0; i < st->cand_count; i++) {
+            bool is_gif = (i < KDOWN_MAX_CANDIDATES && p->cand_is_gif[i]) ||
+                          ytdlp_candidate_is_gif(&st->cands[i]);
+            if (is_gif) gif_cands++;
+            else real_videos++;
+        }
+        if (real_videos > 0 && gif_cands > 0) {
+            size_t w = 0;
+            for (size_t i = 0; i < st->cand_count; i++) {
+                bool is_gif = (i < KDOWN_MAX_CANDIDATES && p->cand_is_gif[i]) ||
+                              ytdlp_candidate_is_gif(&st->cands[i]);
+                if (!is_gif) {
+                    if (w != i) st->cands[w] = st->cands[i];
+                    if (w < KDOWN_MAX_CANDIDATES) p->cand_is_gif[w] = false;
+                    w++;
+                }
+            }
+            st->cand_count = w;
         }
 
         if (st->cand_count > 0) {
@@ -1988,7 +2099,10 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
     const kdown_dl_opts_t *opts = &dl->opts;
-    if (dl->quality == QUAL_AUDIO && opts->audio_fmt != AUD_FMT_ORIG && !has_ffmpeg) {
+    bool is_image = is_known_image_ext(dl->probed_ext) ||
+                    rules_is_image_ref(dl->filename, dl->url, NULL, 0) ||
+                    rules_is_gif_url(dl->url);
+    if (!is_image && dl->quality == QUAL_AUDIO && opts->audio_fmt != AUD_FMT_ORIG && !has_ffmpeg) {
         if (err_buf && err_cap > 0) {
             snprintf(err_buf, err_cap, "ffmpeg is required to convert audio to %s",
                      kdown_audio_fmt_label(opts->audio_fmt));
@@ -2016,15 +2130,15 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
     if (ok && out_tmpl && out_tmpl[0]) {
         ok = argv_push(out, "-o") && argv_push(out, out_tmpl);
     }
-    if (ok) {
-        ok = argv_push(out, "-f") && argv_push(out, fmt);
-    }
-
-    bool is_audio = (dl->quality == QUAL_AUDIO);
-    bool is_webm = (!is_audio &&
+    bool is_audio = (!is_image && dl->quality == QUAL_AUDIO);
+    bool is_webm = (!is_image && !is_audio &&
                     ((has_ffmpeg && opts->video_fmt == VID_FMT_WEBM) ||
                      (opts->video_fmt == VID_FMT_AUTO && dl->probed_ext[0] &&
                       strcasecmp(dl->probed_ext, "webm") == 0)));
+
+    if (ok && !is_image) {
+        ok = argv_push(out, "-f") && argv_push(out, fmt);
+    }
 
     if (ok && is_audio) {
         const char *aext = kdown_audio_fmt_ext(opts->audio_fmt);
@@ -2033,7 +2147,7 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
                  argv_push(out, "--audio-format") &&
                  argv_push(out, aext);
         }
-    } else if (ok) {
+    } else if (ok && !is_image) {
         const char *vext = kdown_video_fmt_ext(opts->video_fmt);
         if (vext[0] && has_ffmpeg) {
             ok = argv_push(out, "--merge-output-format") &&
@@ -2042,7 +2156,7 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
     }
 
     bool dl_has_subs = dl->has_manual_subs || dl->has_auto_subs;
-    bool allow_subs = (!is_audio && opts->sub_mode != SUB_OFF &&
+    bool allow_subs = (!is_image && !is_audio && opts->sub_mode != SUB_OFF &&
                        (!dl->sub_known || dl_has_subs));
     if (ok && allow_subs) {
         bool write_manual = !dl->sub_known || dl->has_manual_subs;
@@ -2074,10 +2188,10 @@ bool ytdlp_build_dl_argv(const kdown_dl_t *dl, bool has_ffmpeg,
         }
     }
 
-    if (ok && opts->embed_metadata && has_ffmpeg) {
+    if (ok && opts->embed_metadata && has_ffmpeg && !is_image) {
         ok = argv_push(out, "--embed-metadata");
     }
-    bool thumb_allowed = has_ffmpeg && !is_webm && (!dl->thumb_known || dl->has_thumbnail);
+    bool thumb_allowed = has_ffmpeg && !is_image && !is_webm && (!dl->thumb_known || dl->has_thumbnail);
     if (ok && opts->embed_thumbnail && thumb_allowed) {
         ok = argv_push(out, "--embed-thumbnail");
     }
@@ -2134,12 +2248,19 @@ bool ytdlp_dl_start(kdown_dl_t *dl, bool has_ffmpeg, const kdown_privacy_t *priv
     snprintf(home_arg, sizeof(home_arg), "home:%s", dir);
     snprintf(temp_arg, sizeof(temp_arg), "temp:%s", dl->tmp_dir);
 
-    /* Custom output template when the user renamed the video (escapes '%' for yt-dlp) */
     char out_tmpl[KDOWN_MAX_TITLE * 2 + 16];
     out_tmpl[0] = '\0';
     if (dl->filename[0]) {
         char safe[KDOWN_MAX_TITLE];
         rules_sanitize_filename(dl->filename, safe, sizeof(safe));
+        if (is_known_image_ext(dl->probed_ext) || rules_is_image_ref(safe, NULL, NULL, 0)) {
+            char stem[KDOWN_MAX_TITLE];
+            char ext[KDOWN_MAX_EXT + 2];
+            rules_split_filename_ext(NULL, safe, stem, sizeof(stem), ext, sizeof(ext));
+            if (stem[0] && ext[0] == '.' && is_known_image_ext(ext + 1)) {
+                snprintf(safe, sizeof(safe), "%s", stem);
+            }
+        }
         size_t w = 0;
         for (size_t i = 0; safe[i] && w + 12 < sizeof(out_tmpl); i++) {
             if (safe[i] == '%') {
