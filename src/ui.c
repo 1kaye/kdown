@@ -7,22 +7,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Base logical layout metrics (multiplied by clamped integer scale) */
-#define TOP_BAR_H       32
-#define BOT_BAR_H       24
-#define PAD_X           14
-#define DL_ROW_H        58
-#define PICKER_HDR_H    36
+#define TOP_BAR_H         32
+#define BOT_BAR_H         24
+#define PAD_X             14
+#define DL_ROW_H          58
+#define PICKER_HDR_H      36
 #define PICKER_FILE_HDR_H 40
-#define PICKER_ACT_H    40
-#define CAND_ROW_H      KDOWN_CAND_ROW_H
-#define FILE_ROW_H      36
-#define SETTINGS_TOP_H  34
-#define SET_HDR_H       24
-#define SET_ROW_H       30
-#define SET_MAX_ROWS    (SET_ROW_EXT_BASE + KDOWN_MAX_EXT_RULES + 1)
+#define PICKER_ACT_H      40
+#define CAND_ROW_H        KDOWN_CAND_ROW_H
+#define FILE_ROW_H        36
+#define SETTINGS_TOP_H    34
+#define SET_ROW_H         29
 
-#define COL_PROG_CANCEL 0x525252u
+#define COL_PROG_CANCEL   0x525252u
 
 typedef struct {
     char label[24];
@@ -32,52 +29,10 @@ typedef struct {
 } privacy_badge_t;
 
 typedef struct {
-    int sc;
-    int top_y;
-    int pad_x;
-    int top_h;
-    int bot_y;
-    int bot_h;
-    int canvas_y;
-    int canvas_h;
-
-    kbit_rect_t privacy_rect;
-    kbit_rect_t settings_btn;
-
-    /* MODE_DOWNLOADS */
-    int dl_list_y;
-    int dl_list_h;
-    int dl_row_h;
-
-    /* MODE_PROBING */
-    kbit_rect_t probe_cancel_btn;
-
-    /* MODE_PICKER */
-    int pick_hdr_y;
-    int pick_hdr_h;
-    int cand_list_y;
-    int cand_list_h;
-    int cand_row_h;
-    kbit_rect_t picker_name_btn;
-    kbit_rect_t file_name_box;
-    kbit_rect_t picker_dir_btn;
-    kbit_rect_t file_dir_box;
-    int pick_act_y;
-    int pick_act_h;
-    kbit_rect_t dl_btn;
-    kbit_rect_t cancel_btn;
     kdown_picker_info_t pinfo;
     kdown_effective_opts_t peff;
     kdown_quality_t active_q;
-
-    /* MODE_SETTINGS */
-    int set_top_y;
-    int set_top_h;
-    int set_list_y;
-    int set_list_h;
-    int set_hdr_h;
-    int set_row_h;
-} ui_layout_t;
+} picker_opts_t;
 
 static const char *shorten_home_path(const char *path, char *out, size_t cap) {
     if (!out || cap == 0) return "";
@@ -155,170 +110,21 @@ static void record_hit(kdown_hit_t *out, kdown_hit_kind_t kind, int index) {
     }
 }
 
-static int clamp_int(int v, int lo, int hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
+static void compute_picker_opts(const kdown_state_t *st, picker_opts_t *po) {
+    memset(po, 0, sizeof(*po));
+    bool has_ff = (!st || !st->has_ffmpeg_checked) ? true : st->has_ffmpeg;
+    kdown_quality_t req_q = st ? st->quality : QUAL_BEST;
+    kdown_video_fmt_t req_vfmt = st ? st->dl_opts.video_fmt : VID_FMT_AUTO;
+    kdown_dl_opts_t def_opts;
+    kdown_dl_opts_default(&def_opts);
+    const kdown_dl_opts_t *opts_ptr = st ? &st->dl_opts : &def_opts;
 
-static bool reg_region(kbit_ui_t *ui, const char *id, const char *label,
-                       kbit_rect_t r, bool text_cursor,
-                       kdown_hit_t *out_hit, kdown_hit_kind_t kind, int index) {
-    kbit_rect_t bounds = { 0, 0, ui->canvas.w, ui->canvas.h };
-    kbit_rect_t vis = kbit_rect_intersect(r, bounds);
-    if (vis.w <= 0 || vis.h <= 0) return false;
-
-    bool clicked = false, hovered = false;
-    (void)kbit_register_custom(ui, id, label ? label : "", vis, true, &clicked, &hovered);
-    if (hovered && text_cursor) {
-        ui->cursor = KBIT_CURSOR_TEXT;
+    ytdlp_compute_picker_info(st, req_q, req_vfmt, has_ff, &po->pinfo);
+    po->active_q = ytdlp_clamp_quality(req_q, po->pinfo.max_height, po->pinfo.audio_only);
+    if (po->active_q != req_q) {
+        ytdlp_compute_picker_info(st, po->active_q, req_vfmt, has_ff, &po->pinfo);
     }
-    if (clicked) {
-        record_hit(out_hit, kind, index);
-    }
-    return hovered;
-}
-
-static bool reg_region_clipped(kbit_ui_t *ui, const char *id, const char *label,
-                               kbit_rect_t r, kbit_rect_t clip_bounds,
-                               bool text_cursor, kdown_hit_t *out_hit,
-                               kdown_hit_kind_t kind, int index) {
-    kbit_rect_t vis = kbit_rect_intersect(r, clip_bounds);
-    return reg_region(ui, id, label, vis, text_cursor, out_hit, kind, index);
-}
-
-static void push_fixed_layout(kbit_ui_t *ui, kbit_rect_t box, kbit_rect_t *out_prev_clip) {
-    int parent = (ui->stack_depth > 0) ? ui->stack[ui->stack_depth - 1].node_idx : -1;
-    *out_prev_clip = kbit_canvas_clip(&ui->canvas, box);
-    if (ui->stack_depth < KBIT_UI_MAX_STACK) {
-        kbit_layout_t *lay = &ui->stack[ui->stack_depth++];
-        memset(lay, 0, sizeof(*lay));
-        lay->bounds = box;
-        lay->clip = ui->canvas.clip;
-        lay->prev_clip = *out_prev_clip;
-        lay->cur_x = box.x;
-        lay->cur_y = box.y;
-        lay->dir = 0;
-        lay->node_idx = parent;
-    }
-}
-
-static void pop_fixed_layout(kbit_ui_t *ui, kbit_rect_t prev_clip) {
-    if (ui->stack_depth > 1) {
-        ui->stack_depth--;
-    }
-    kbit_canvas_unclip(&ui->canvas, prev_clip);
-}
-
-static void place_selectable_label(kbit_ui_t *ui, const char *id,
-                                   kbit_rect_t box, kbit_rect_t clip_bounds,
-                                   const char *text, uint32_t color) {
-    if (!ui || !text || !text[0] || box.w <= 0 || box.h <= 0) return;
-    int sc = ui->canvas.scale;
-    int lh = KBIT_FONT_H * sc;
-    int ly = box.y + (box.h - lh) / 2;
-    kbit_rect_t target = { box.x, ly, box.w, lh };
-    kbit_rect_t vis = kbit_rect_intersect(target, clip_bounds);
-    if (vis.w <= 0 || vis.h <= 0) return;
-    /* Keep node geometry inside clip_bounds so scrolled rows stay lint-clean */
-    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
-    vis = kbit_rect_intersect(vis, vp);
-    if (vis.w <= 0 || vis.h <= 0) return;
-    if (vis.h < lh) {
-        /* Partially clipped line: draw clipped non-interactively to avoid OOB node */
-        kbit_rect_t prev = kbit_canvas_clip(&ui->canvas, clip_bounds);
-        kbit_draw_text_clipped(&ui->canvas, target.x, target.y, target.w, text, color);
-        kbit_canvas_unclip(&ui->canvas, prev);
-        return;
-    }
-    kbit_rect_t prev;
-    push_fixed_layout(ui, vis, &prev);
-    (void)kbit_label_selectable(ui, id, text, color);
-    pop_fixed_layout(ui, prev);
-}
-
-static void place_text_input(kbit_ui_t *ui, const char *id, kbit_rect_t box,
-                             char *buf, size_t cap, const char *prefix,
-                             const char *suffix, bool select_all,
-                             kdown_hit_t *out_hit) {
-    if (!ui || !id || !buf || cap < 2) return;
-    int sc = ui->canvas.scale;
-    int input_h = KBIT_FONT_H * sc + 8 * sc;
-    if (box.w <= 8 * sc || box.h <= 0) return;
-
-    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
-    kbit_rect_t vis = kbit_rect_intersect(box, vp);
-    if (vis.w <= 8 * sc || vis.h <= 0) return;
-
-    /* Center vertically when container is slightly taller than input_h */
-    kbit_rect_t target = vis;
-    if (target.h > input_h) {
-        target.y += (target.h - input_h) / 2;
-        target.h = input_h;
-    } else if (target.h < input_h) {
-        /* Too small vertically (e.g. tiny fuzz viewport): skip widget allocation */
-        return;
-    }
-
-    const char *prev_focus = kbit_ui_focused_id(ui);
-    bool was_focused = (prev_focus && strcmp(prev_focus, id) == 0);
-    bool submitted = false;
-    kbit_text_input_opts_t opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.prefix = prefix;
-    opts.locked_suffix = (suffix && suffix[0]) ? suffix : NULL;
-    opts.select_all_on_focus = select_all;
-    opts.auto_focus = true;
-    opts.out_submitted = &submitted;
-
-    kbit_rect_t prev;
-    push_fixed_layout(ui, target, &prev);
-    (void)kbit_text_input_ex(ui, id, buf, cap, 0, &opts);
-    pop_fixed_layout(ui, prev);
-
-    if (submitted) {
-        record_hit(out_hit, HIT_EDIT_SUBMIT, 0);
-    } else if (was_focused && strcmp(kbit_ui_focused_id(ui), id) != 0) {
-        record_hit(out_hit, HIT_EDIT_CANCEL, 0);
-    } else if (ui->mouse_pressed && kbit_rect_contains(target, ui->mouse_x, ui->mouse_y)) {
-        record_hit(out_hit, HIT_EDIT_ACTIVE, 0);
-    }
-}
-
-static void draw_text_centered(kbit_canvas_t *c, int y, int max_w,
-                               const char *s, uint32_t rgb) {
-    if (!s || max_w <= 0) return;
-    int tw = kbit_font_text_width(s, c->scale);
-    if (tw > max_w) tw = max_w;
-    int x = (c->w - tw) / 2;
-    kbit_draw_text_clipped(c, x, y, max_w, s, rgb);
-}
-
-static void place_text_centered_selectable(kbit_ui_t *ui, const char *id,
-                                           int y, int max_w, const char *s,
-                                           uint32_t rgb) {
-    if (!ui || !s || !s[0] || max_w <= 0) return;
-    int sc = ui->canvas.scale;
-    int tw = kbit_font_text_width(s, sc);
-    if (tw > max_w) tw = max_w;
-    if (tw <= 0) tw = max_w;
-    int x = (ui->canvas.w - tw) / 2;
-    if (x < 0) x = 0;
-    kbit_rect_t box = { x, y, tw, KBIT_FONT_H * sc };
-    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
-    place_selectable_label(ui, id, box, vp, s, rgb);
-}
-
-static int settings_section_for_row(size_t row) {
-    if (row < (size_t)SET_ROW_CAT_BASE) return 0;
-    if (row < (size_t)SET_ROW_EXT_BASE) return 1;
-    return 2;
-}
-
-static const char *settings_section_title(int sec) {
-    if (sec == 0) return "PRIVACY";
-    if (sec == 1) return "DEFAULT FOLDERS (CATEGORIES)";
-    return "CUSTOM EXTENSION RULES";
+    ytdlp_resolve_effective_opts(po->active_q, opts_ptr, &po->pinfo, has_ff, &po->peff);
 }
 
 static size_t safe_ext_rule_count(const kdown_state_t *st) {
@@ -327,253 +133,278 @@ static size_t safe_ext_rule_count(const kdown_state_t *st) {
     return n > KDOWN_MAX_EXT_RULES ? KDOWN_MAX_EXT_RULES : n;
 }
 
-static void compute_layout(ui_layout_t *L, const kbit_theme_t *t, int w, int h,
-                           int top_y, int scale, const kdown_state_t *st) {
-    memset(L, 0, sizeof(*L));
+static int settings_vidx_for_row(size_t row, bool skip_hdr) {
+    int sec = (row >= (size_t)SET_ROW_EXT_BASE) ? 2 :
+              (row >= (size_t)SET_ROW_CAT_BASE ? 1 : 0);
+    return (int)row + sec + (skip_hdr ? 1 : 0);
+}
+
+static bool settings_vidx_decode(int vidx, size_t ext_cnt, bool *is_hdr,
+                                 const char **hdr_title, size_t *out_row) {
+    int h1 = 1 + SET_ROW_CAT_BASE;
+    int h2 = 2 + SET_ROW_EXT_BASE;
+    if (vidx == 0) {
+        *is_hdr = true; *hdr_title = "PRIVACY"; return true;
+    }
+    if (vidx == h1) {
+        *is_hdr = true; *hdr_title = "DEFAULT FOLDERS (CATEGORIES)"; return true;
+    }
+    if (vidx == h2) {
+        *is_hdr = true; *hdr_title = "CUSTOM EXTENSION RULES"; return true;
+    }
+    int r = (vidx < h1) ? vidx - 1 :
+            (vidx < h2 ? vidx - 2 : vidx - 3);
+    if (r < 0 || (size_t)r > (size_t)SET_ROW_EXT_BASE + ext_cnt) return false;
+    *is_hdr = false;
+    *out_row = (size_t)r;
+    return true;
+}
+
+static bool reg_hit(kbit_ui_t *ui, const char *id, const char *label,
+                    kbit_rect_t r, kbit_rect_t clip_bounds,
+                    kdown_hit_t *out_hit, kdown_hit_kind_t kind, int index) {
+    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
+    kbit_rect_t vis = kbit_rect_intersect(kbit_rect_intersect(r, clip_bounds), vp);
+    if (vis.w <= 0 || vis.h <= 0) return false;
+
+    bool clicked = false, hovered = false;
+    (void)kbit_register_custom(ui, id, label ? label : "", vis, true, &clicked, &hovered);
+    if (clicked) record_hit(out_hit, kind, index);
+    return hovered;
+}
+
+static void draw_sel_label_in(kbit_ui_t *ui, const char *id,
+                              kbit_rect_t box, kbit_rect_t clip_bounds,
+                              const char *text, uint32_t color) {
+    if (!ui || !text || !text[0] || box.w <= 0 || box.h <= 0 || ui->stack_depth <= 0) return;
+    int sc = ui->canvas.scale;
+    int lh = KBIT_FONT_H * sc;
+    int ly = box.y + (box.h - lh) / 2;
+    kbit_rect_t target = { box.x, ly, box.w, lh };
+    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
+    kbit_rect_t vis = kbit_rect_intersect(kbit_rect_intersect(target, clip_bounds), vp);
+    if (vis.w <= 0 || vis.h <= 0) return;
+    if (vis.h < lh) {
+        kbit_rect_t prev = kbit_canvas_clip(&ui->canvas, clip_bounds);
+        kbit_draw_text_clipped(&ui->canvas, target.x, target.y, target.w, text, color);
+        kbit_canvas_unclip(&ui->canvas, prev);
+        return;
+    }
+    kbit_layout_t *lay = &ui->stack[ui->stack_depth - 1];
+    kbit_layout_t saved = *lay;
+    kbit_rect_t prev = kbit_canvas_clip(&ui->canvas, vis);
+    lay->bounds = vis;
+    lay->clip = ui->canvas.clip;
+    lay->cur_x = vis.x;
+    lay->cur_y = vis.y;
+    lay->dir = 0;
+    lay->pad = 0;
+    lay->gap = 0;
+    (void)kbit_label_selectable(ui, id, text, color);
+    *lay = saved;
+    kbit_canvas_unclip(&ui->canvas, prev);
+}
+
+static void run_text_input(kbit_ui_t *ui, const char *id, char *buf, size_t cap,
+                           int width_log, const char *prefix, const char *suffix,
+                           bool select_all, bool read_only, kdown_hit_t *out_hit,
+                           kdown_hit_kind_t submit_kind) {
+    const char *prev_focus = kbit_ui_focused_id(ui);
+    bool was_focused = (prev_focus && strcmp(prev_focus, id) == 0);
+    bool submitted = false;
+    kbit_text_input_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.prefix = prefix;
+    opts.locked_suffix = (suffix && suffix[0]) ? suffix : NULL;
+    opts.select_all_on_focus = select_all;
+    opts.read_only = read_only;
+    opts.auto_focus = !read_only;
+    opts.out_submitted = &submitted;
+
+    (void)kbit_text_input_ex(ui, id, buf, cap, width_log, &opts);
+    if (read_only) return;
+    if (submitted) {
+        record_hit(out_hit, submit_kind, 0);
+    } else if (was_focused && strcmp(kbit_ui_focused_id(ui), id) != 0) {
+        record_hit(out_hit, HIT_EDIT_CANCEL, 0);
+    } else if (ui->mouse_pressed) {
+        const kbit_node_t *n = kbit_ui_find_node(ui, id);
+        if (n && kbit_rect_contains(n->rect, ui->mouse_x, ui->mouse_y)) {
+            record_hit(out_hit, HIT_EDIT_ACTIVE, 0);
+        }
+    }
+}
+
+static void run_text_input_in(kbit_ui_t *ui, const char *id, kbit_rect_t box,
+                              char *buf, size_t cap, const char *prefix,
+                              kdown_hit_t *out_hit) {
+    if (!ui || !id || !buf || cap < 2 || ui->stack_depth <= 0) return;
+    int sc = ui->canvas.scale;
+    int ih = KBIT_FONT_H * sc + 8 * sc;
+    kbit_rect_t vp = { 0, 0, ui->canvas.w, ui->canvas.h };
+    kbit_rect_t vis = kbit_rect_intersect(box, vp);
+    if (vis.w <= 8 * sc || vis.h < ih) return;
+    if (vis.h > ih) {
+        vis.y += (vis.h - ih) / 2;
+        vis.h = ih;
+    }
+    kbit_layout_t *lay = &ui->stack[ui->stack_depth - 1];
+    kbit_layout_t saved = *lay;
+    kbit_rect_t prev = kbit_canvas_clip(&ui->canvas, vis);
+    lay->bounds = vis;
+    lay->clip = ui->canvas.clip;
+    lay->cur_x = vis.x;
+    lay->cur_y = vis.y;
+    lay->dir = 0;
+    lay->pad = 0;
+    lay->gap = 0;
+    run_text_input(ui, id, buf, cap, 0, prefix, NULL, false, false, out_hit, HIT_EDIT_SUBMIT);
+    *lay = saved;
+    kbit_canvas_unclip(&ui->canvas, prev);
+}
+
+static void draw_bar_strip(kbit_ui_t *ui, bool bottom_line, bool top_line) {
+    if (ui->stack_depth <= 0) return;
+    kbit_rect_t b = ui->stack[ui->stack_depth - 1].bounds;
+    int sc = ui->canvas.scale;
+    kbit_draw_rect(&ui->canvas, b, ui->theme.sub_bg);
+    if (top_line) kbit_draw_hline(&ui->canvas, b.x, b.y, b.w, ui->theme.hairline, sc);
+    if (bottom_line) kbit_draw_hline(&ui->canvas, b.x, b.y + b.h - sc, b.w, ui->theme.hairline, sc);
+}
+
+static void draw_row_label(kbit_ui_t *ui, const char *text, int w_log, int h_log, uint32_t col) {
+    int sc = ui->canvas.scale;
+    kbit_rect_t r = kbit_alloc_rect(ui, w_log * sc, h_log * sc);
+    if (r.w <= 0 || r.h <= 0 || !text) return;
+    kbit_draw_text_clipped(&ui->canvas, r.x, r.y + (r.h - KBIT_FONT_H * sc) / 2, r.w, text, col);
+}
+
+static void draw_center_text(kbit_ui_t *ui, const char *text, int h_log, uint32_t col) {
+    int sc = ui->canvas.scale;
+    kbit_rect_t r = kbit_alloc_rect(ui, 0, h_log * sc);
+    if (r.w <= 0 || r.h <= 0 || !text) return;
+    int tw = kbit_font_text_width(text, sc);
+    int x = r.x + (r.w > tw ? (r.w - tw) / 2 : 0);
+    kbit_draw_text_clipped(&ui->canvas, x, r.y + (r.h - KBIT_FONT_H * sc) / 2, r.w, text, col);
+}
+
+static void draw_center_sel_label(kbit_ui_t *ui, const char *id, const char *text,
+                                  int h_log, uint32_t col) {
+    int sc = ui->canvas.scale;
+    kbit_rect_t r = kbit_alloc_rect(ui, 0, h_log * sc);
+    if (r.w <= 0 || r.h <= 0 || !text || !text[0]) return;
+    int tw = kbit_font_text_width(text, sc);
+    if (tw > r.w) tw = r.w;
+    kbit_rect_t box = { r.x + (r.w - tw) / 2, r.y, tw, r.h };
+    draw_sel_label_in(ui, id, box, r, text, col);
+}
+
+static bool tip_button(kbit_ui_t *ui, const char *id, const char *label,
+                       bool active, bool disabled, const char *tooltip) {
+    kbit_btn_style_t bs = disabled ? KBIT_BTN_DISABLED
+                        : (active ? KBIT_BTN_ACTIVE : KBIT_BTN_NORMAL);
+    bool clicked = kbit_button(ui, id, label, bs);
+    if (tooltip && tooltip[0]) {
+        const kbit_node_t *n = kbit_ui_find_node(ui, id);
+        if (n) kbit_tooltip(ui, n->rect, tooltip);
+    }
+    return disabled ? false : clicked;
+}
+
+static int draw_micro_badge(kbit_canvas_t *c, int x, int y, int max_x,
+                            const char *text, uint32_t fg, uint32_t bg, uint32_t bdr) {
+    if (!text || !text[0] || x >= max_x) return x;
+    int sc = c->scale;
+    int pad = 4 * sc;
+    int bw = kbit_font_text_width(text, sc) + 2 * pad;
+    int bh = KBIT_FONT_H * sc + 2 * sc;
+    if (x + bw > max_x) return x;
+    kbit_rect_t r = { x, y, bw, bh };
+    kbit_draw_rect(c, r, bg);
+    kbit_draw_rect_outline(c, r, bdr, sc);
+    kbit_draw_text(c, x + pad, y + sc, text, fg);
+    return x + bw + 4 * sc;
+}
+
+static int clamped_body_h(int h, int scale) {
     int sc = kbit_font_clamp_scale(scale);
-    L->sc = sc;
-    L->top_y = top_y;
-    L->pad_x = PAD_X * sc;
-    int avail_h = h - top_y;
-    if (avail_h < 0) avail_h = 0;
-
-    L->top_h = TOP_BAR_H * sc;
-    L->bot_h = BOT_BAR_H * sc;
-    if (L->top_h + L->bot_h > avail_h) {
-        L->top_h = avail_h / 2;
-        L->bot_h = avail_h - L->top_h;
+    int top_h = TOP_BAR_H * sc;
+    int bot_h = BOT_BAR_H * sc;
+    int avail_h = h > 0 ? h : 0;
+    if (top_h + bot_h > avail_h) {
+        top_h = avail_h / 2;
+        bot_h = avail_h - top_h;
     }
-    L->bot_y = h - L->bot_h;
-    L->canvas_y = top_y + L->top_h;
-    L->canvas_h = L->bot_y - L->canvas_y;
-    if (L->canvas_h < 0) L->canvas_h = 0;
-
-    /* Top bar: Left = kdown + privacy badge, Right = [Rules/Settings] */
-    int brand_w = kbit_font_text_width("kdown", sc);
-    int left_end = L->pad_x + brand_w;
-
-    privacy_badge_t pb = compute_privacy_badge(t, st);
-    int badge_w = kbit_font_text_width(pb.label, sc) + 12 * sc;
-    int badge_h = 22 * sc;
-    if (badge_h > L->top_h - 4 * sc) badge_h = L->top_h - 4 * sc;
-    if (badge_h < 1) badge_h = L->top_h;
-    int badge_x = left_end + 10 * sc;
-    if (badge_x + badge_w <= w - L->pad_x && badge_h > 0) {
-        L->privacy_rect = (kbit_rect_t){
-            badge_x, top_y + (L->top_h - badge_h) / 2, badge_w, badge_h
-        };
-        left_end = badge_x + badge_w;
-    }
-
-    int right_min_x = left_end + 12 * sc;
-    int avail_right = w - L->pad_x - right_min_x;
-    int item_h = L->top_h - 6 * sc;
-    if (item_h < 1) item_h = L->top_h;
-    int item_y = top_y + (L->top_h - item_h) / 2;
-
-    if (avail_right > 0 && item_h > 0) {
-        const char *set_lbl = "Rules/Settings";
-        int set_w = kbit_font_text_width(set_lbl, sc) + 14 * sc;
-        if (avail_right >= set_w) {
-            L->settings_btn = (kbit_rect_t){ w - L->pad_x - set_w, item_y, set_w, item_h };
-        }
-    }
-
-    /* MODE_DOWNLOADS */
-    L->dl_list_y = L->canvas_y;
-    L->dl_list_h = L->canvas_h;
-    L->dl_row_h = DL_ROW_H * sc;
-
-    /* MODE_PROBING */
-    {
-        int btn_w = kbit_font_text_width("Cancel", sc) + 24 * sc;
-        int btn_h = 26 * sc;
-        int cy = L->canvas_y + L->canvas_h / 2 + 42 * sc;
-        if (btn_w <= w && cy >= L->canvas_y && cy + btn_h <= L->bot_y) {
-            L->probe_cancel_btn = (kbit_rect_t){ (w - btn_w) / 2, cy, btn_w, btn_h };
-        }
-    }
-
-    /* MODE_PICKER */
-    bool is_file_picker = st && st->picker_kind == DL_KIND_FILE;
-    L->pick_hdr_y = L->canvas_y;
-    L->pick_hdr_h = (is_file_picker ? PICKER_FILE_HDR_H : PICKER_HDR_H) * sc;
-    L->pick_act_h = PICKER_ACT_H * sc;
-    if (L->pick_hdr_h + L->pick_act_h > L->canvas_h) {
-        L->pick_hdr_h = L->canvas_h / 2;
-        L->pick_act_h = L->canvas_h - L->pick_hdr_h;
-    }
-    L->pick_act_y = L->bot_y - L->pick_act_h;
-    L->cand_row_h = CAND_ROW_H * sc;
-
-    if (!is_file_picker) {
-        bool has_ff = (!st || !st->has_ffmpeg_checked) ? true : st->has_ffmpeg;
-        kdown_quality_t req_q = st ? st->quality : QUAL_BEST;
-        kdown_video_fmt_t req_vfmt = st ? st->dl_opts.video_fmt : VID_FMT_AUTO;
-        kdown_dl_opts_t def_opts;
-        kdown_dl_opts_default(&def_opts);
-        const kdown_dl_opts_t *opts_ptr = st ? &st->dl_opts : &def_opts;
-
-        ytdlp_compute_picker_info(st, req_q, req_vfmt, has_ff, &L->pinfo);
-        L->active_q = ytdlp_clamp_quality(req_q, L->pinfo.max_height, L->pinfo.audio_only);
-        if (L->active_q != req_q) {
-            ytdlp_compute_picker_info(st, L->active_q, req_vfmt, has_ff, &L->pinfo);
-        }
-        ytdlp_resolve_effective_opts(L->active_q, opts_ptr, &L->pinfo, has_ff, &L->peff);
-
-        L->cand_list_y = L->pick_hdr_y + L->pick_hdr_h;
-        L->cand_list_h = L->pick_act_y - L->cand_list_y;
-        if (L->cand_list_h < 0) L->cand_list_h = 0;
-    } else {
-        L->cand_list_y = L->pick_hdr_y + L->pick_hdr_h;
-        int row_h = FILE_ROW_H * sc;
-        int label_col = 92 * sc;
-        int val_x = L->pad_x + label_col;
-        int bh = 24 * sc;
-
-        /* Row 0: File name + Rename button */
-        int ny = L->cand_list_y + 12 * sc;
-        int nby = ny + (row_h - bh) / 2;
-        if (ny + row_h <= L->pick_act_y && val_x < w - L->pad_x) {
-            int btn_w = kbit_font_text_width("Rename (n)", sc) + 16 * sc;
-            if (val_x + btn_w <= w - L->pad_x) {
-                L->picker_name_btn = (kbit_rect_t){ w - L->pad_x - btn_w, nby, btn_w, bh };
-            }
-            L->file_name_box = (kbit_rect_t){ val_x, nby, w - L->pad_x - val_x, bh };
-        }
-
-        /* Row 3: Folder + Change button */
-        int fy = L->cand_list_y + 12 * sc + 3 * row_h;
-        int by = fy + (row_h - bh) / 2;
-        if (fy + row_h <= L->pick_act_y && val_x < w - L->pad_x) {
-            int btn_w = kbit_font_text_width("Change (d)", sc) + 16 * sc;
-            if (val_x + btn_w <= w - L->pad_x) {
-                L->picker_dir_btn = (kbit_rect_t){ w - L->pad_x - btn_w, by, btn_w, bh };
-            }
-            L->file_dir_box = (kbit_rect_t){ val_x, by, w - L->pad_x - val_x, bh };
-        }
-        L->cand_list_h = L->pick_act_y - L->cand_list_y;
-        if (L->cand_list_h < 0) L->cand_list_h = 0;
-    }
-
-    /* Picker footer action buttons */
-    {
-        int btn_h = 26 * sc;
-        if (btn_h > L->pick_act_h - 4 * sc) btn_h = L->pick_act_h - 4 * sc;
-        int btn_y = L->pick_act_y + (L->pick_act_h - btn_h) / 2;
-        int dl_w = kbit_font_text_width("Download", sc) + 24 * sc;
-        int can_w = kbit_font_text_width("Cancel", sc) + 20 * sc;
-        if (btn_h > 0 && w - L->pad_x - dl_w >= L->pad_x) {
-            L->dl_btn = (kbit_rect_t){ w - L->pad_x - dl_w, btn_y, dl_w, btn_h };
-            if (L->dl_btn.x - 8 * sc - can_w >= L->pad_x) {
-                L->cancel_btn = (kbit_rect_t){ L->dl_btn.x - 8 * sc - can_w, btn_y, can_w, btn_h };
-            }
-        }
-    }
-
-    /* MODE_SETTINGS */
-    L->set_top_y = L->canvas_y;
-    L->set_top_h = SETTINGS_TOP_H * sc;
-    if (L->set_top_h > L->canvas_h) L->set_top_h = L->canvas_h;
-    L->set_list_y = L->set_top_y + L->set_top_h;
-    L->set_list_h = L->bot_y - L->set_list_y;
-    if (L->set_list_h < 0) L->set_list_h = 0;
-    L->set_hdr_h = SET_HDR_H * sc;
-    L->set_row_h = SET_ROW_H * sc;
+    int body_h = avail_h - top_h - bot_h;
+    return body_h > 0 ? body_h : 0;
 }
 
 int ui_visible_rows(int h, int scale, kdown_mode_t mode) {
-    kbit_theme_t t = kbit_theme_default();
-    ui_layout_t L;
-    compute_layout(&L, &t, 800, h, 0, scale, NULL);
-    if (mode == MODE_PICKER) {
-        return (L.cand_row_h > 0 && L.cand_list_h > 0) ? (L.cand_list_h / L.cand_row_h) : 0;
-    }
+    int sc = kbit_font_clamp_scale(scale);
+    int body_h = clamped_body_h(h, scale);
+    if (body_h <= 0) return 0;
+
     if (mode == MODE_DOWNLOADS) {
-        return (L.dl_row_h > 0 && L.dl_list_h > 0) ? (L.dl_list_h / L.dl_row_h) : 0;
+        return body_h / (DL_ROW_H * sc);
+    }
+    if (mode == MODE_PICKER) {
+        int list_h = body_h - (PICKER_HDR_H + PICKER_ACT_H) * sc;
+        return list_h > 0 ? list_h / (CAND_ROW_H * sc) : 0;
     }
     if (mode == MODE_SETTINGS) {
-        if (L.set_row_h <= 0 || L.set_list_h <= 0) return 0;
-        int avail = L.set_list_h - 3 * L.set_hdr_h;
-        if (avail < L.set_row_h) {
-            return (L.set_list_h >= L.set_hdr_h + L.set_row_h) ? 1 : 0;
-        }
-        return avail / L.set_row_h;
+        int list_h = body_h - SETTINGS_TOP_H * sc;
+        if (list_h <= 0) return 0;
+        int rows = list_h / (SET_ROW_H * sc);
+        return rows > 3 ? rows - 3 : (rows > 0 ? 1 : 0);
     }
     return 0;
 }
 
-static void draw_pill_btn(kbit_canvas_t *c, const kbit_theme_t *t, kbit_rect_t r,
-                          const char *label, bool active, bool hovered, bool disabled) {
-    if (r.w <= 0 || r.h <= 0) return;
-    int sc = c->scale;
-    uint32_t bg, fg;
-    if (disabled) {
-        bg = t->btn_dis_bg;
-        fg = t->btn_dis_fg;
-    } else if (active) {
-        bg = hovered ? t->accent : t->pill_act_bg;
-        fg = t->pill_act_fg;
-    } else {
-        bg = hovered ? t->pill_hover : t->pill_bg;
-        fg = hovered ? t->text_pri : t->text_sec;
+static void render_top_bar(kbit_ui_t *ui, const kdown_state_t *st, kdown_hit_t *hit) {
+    const kbit_theme_t *t = &ui->theme;
+    int sc = ui->canvas.scale;
+    if (ui->canvas.h < TOP_BAR_H * sc) return;
+
+    kbit_topbar_begin(ui, "topbar", TOP_BAR_H);
+    kbit_layout_t *tl = &ui->stack[ui->stack_depth - 1];
+    if (tl->bounds.w >= 64 * sc) {
+        kbit_label(ui, "brand", "kdown", t->text_pri);
     }
-    kbit_draw_rect(c, r, bg);
-    if (!active || disabled) {
-        kbit_draw_rect_outline(c, r, t->pill_bdr, sc);
+
+    privacy_badge_t pb = compute_privacy_badge(t, st);
+    int badge_w = kbit_measure_badge_w(ui, pb.label);
+    if (tl->cur_x + badge_w <= tl->bounds.x + tl->bounds.w - tl->pad) {
+        if (kbit_badge(ui, "privacy_badge", pb.label, pb.fg, pb.bg, pb.bdr, true)) {
+            record_hit(hit, HIT_PRIVACY_BADGE, 0);
+        }
     }
-    int tx = r.x + (r.w - kbit_font_text_width(label, sc)) / 2;
-    int ty = r.y + (r.h - KBIT_FONT_H * sc) / 2;
-    kbit_draw_text_clipped(c, tx < r.x ? r.x : tx, ty, r.w, label, fg);
+
+    int set_w = kbit_measure_button_w(ui, "Rules/Settings");
+    int rem = (tl->bounds.x + tl->bounds.w - tl->pad) - tl->cur_x;
+    if (rem >= set_w) {
+        kbit_spacer_flex(ui, set_w);
+        kbit_btn_style_t bs = (st->mode == MODE_SETTINGS) ? KBIT_BTN_ACTIVE : KBIT_BTN_NORMAL;
+        if (kbit_button(ui, "btn_settings", "Rules/Settings", bs)) {
+            record_hit(hit, HIT_SETTINGS_BTN, 0);
+        }
+    }
+    kbit_topbar_end(ui);
 }
 
-static void render_top_bar(kbit_ui_t *ui, const ui_layout_t *L,
-                           const kdown_state_t *st, kdown_hit_t *hit) {
-    kbit_canvas_t *c = &ui->canvas;
+static void render_bot_bar(kbit_ui_t *ui, const kdown_state_t *st, const picker_opts_t *po) {
     const kbit_theme_t *t = &ui->theme;
-    int sc = c->scale;
+    int sc = ui->canvas.scale;
+    if (ui->canvas.h < (TOP_BAR_H + BOT_BAR_H) * sc) return;
 
-    kbit_draw_rect(c, (kbit_rect_t){ 0, L->top_y, c->w, L->top_h }, t->bar_bg);
-    kbit_draw_hline(c, 0, L->top_y + L->top_h - sc, c->w, t->hairline, sc);
-
-    int ty = L->top_y + (L->top_h - KBIT_FONT_H * sc) / 2;
-    kbit_draw_text(c, L->pad_x, ty, "kdown", t->text_pri);
-
-    /* Clickable semantic privacy badge */
-    if (L->privacy_rect.w > 0 && L->privacy_rect.h > 0) {
-        privacy_badge_t pb = compute_privacy_badge(t, st);
-        bool hov = reg_region(ui, "privacy_badge", pb.label, L->privacy_rect, false,
-                              hit, HIT_PRIVACY_BADGE, 0);
-        kbit_rect_t r = L->privacy_rect;
-        kbit_draw_rect(c, r, hov ? t->hover_bg : pb.bg);
-        kbit_draw_rect_outline(c, r, hov ? pb.fg : pb.bdr, sc);
-        int tx = r.x + (r.w - kbit_font_text_width(pb.label, sc)) / 2;
-        int bty = r.y + (r.h - KBIT_FONT_H * sc) / 2;
-        kbit_draw_text(c, tx, bty, pb.label, pb.fg);
-    }
-
-    /* [Rules/Settings] button */
-    if (L->settings_btn.w > 0 && L->settings_btn.h > 0) {
-        bool hov = reg_region(ui, "btn_settings", "Rules/Settings", L->settings_btn, false,
-                              hit, HIT_SETTINGS_BTN, 0);
-        draw_pill_btn(c, t, L->settings_btn, "Rules/Settings",
-                      st->mode == MODE_SETTINGS, hov, false);
-    }
-}
-
-static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_state_t *st) {
-    kbit_canvas_t *c = &ui->canvas;
-    const kbit_theme_t *t = &ui->theme;
-    int sc = c->scale;
-
-    kbit_draw_rect(c, (kbit_rect_t){ 0, L->bot_y, c->w, L->bot_h }, t->bar_bg);
-    kbit_draw_hline(c, 0, L->bot_y, c->w, t->hairline, sc);
-
-    int ty = L->bot_y + (L->bot_h - KBIT_FONT_H * sc) / 2;
-    int max_w = c->w - 2 * L->pad_x;
+    kbit_statusbar_begin(ui, "statusbar", BOT_BAR_H);
+    kbit_layout_t *sl = &ui->stack[ui->stack_depth - 1];
+    int max_w = sl->bounds.w - 2 * sl->pad;
+    int ty = sl->bounds.y + (sl->bounds.h - KBIT_FONT_H * sc) / 2;
 
     if (st->status_msg[0]) {
-        kbit_draw_text_clipped(c, L->pad_x, ty, max_w, st->status_msg, t->text_pri);
+        kbit_draw_text_clipped(&ui->canvas, sl->bounds.x + sl->pad, ty, max_w,
+                               st->status_msg, t->text_pri);
+        kbit_statusbar_end(ui);
         return;
     }
 
@@ -596,13 +427,13 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
             int avail_q = 0;
             for (int i = 0; i < QUAL_COUNT; i++) {
                 if (i == QUAL_AUDIO) continue;
-                if (ytdlp_quality_available((kdown_quality_t)i, L->pinfo.max_height, L->pinfo.audio_only)) {
+                if (ytdlp_quality_available((kdown_quality_t)i, po->pinfo.max_height, po->pinfo.audio_only)) {
                     avail_q++;
                 }
             }
             if (avail_q < 1) avail_q = 1;
             if (st->cand_count > 1) {
-                if (L->active_q == QUAL_AUDIO || L->pinfo.audio_only) {
+                if (po->active_q == QUAL_AUDIO || po->pinfo.audio_only) {
                     snprintf(hint_buf, sizeof(hint_buf),
                              "/ filter  Space check  a all  v mode  f fmt  n name  d dir  Enter dl");
                 } else {
@@ -610,10 +441,10 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
                              "/ filter  Space check  a all  1-%d qual  f fmt  n name  d dir  Enter dl",
                              avail_q);
                 }
-            } else if (L->active_q == QUAL_AUDIO || L->pinfo.audio_only) {
+            } else if (po->active_q == QUAL_AUDIO || po->pinfo.audio_only) {
                 snprintf(hint_buf, sizeof(hint_buf),
                          "v mode  f fmt  m meta  t thumb  n rename  d dir  Enter dl");
-            } else if (L->pinfo.can_subs && L->pinfo.sub_lang_count > 1) {
+            } else if (po->pinfo.can_subs && po->pinfo.sub_lang_count > 1) {
                 snprintf(hint_buf, sizeof(hint_buf),
                          "1-%d qual  f fmt  c subs  g lang  m meta  t thumb  n name  d dir  Enter dl",
                          avail_q);
@@ -627,65 +458,67 @@ static void render_bot_bar(kbit_ui_t *ui, const ui_layout_t *L, const kdown_stat
     } else if (st->mode == MODE_SETTINGS) {
         hint = "Enter change/toggle   e edit inline   a add rule   x delete rule   j/k move   Esc back";
     }
-    kbit_draw_text_clipped(c, L->pad_x, ty, max_w, hint, t->text_dim);
+    if (max_w > 0) {
+        kbit_draw_text_clipped(&ui->canvas, sl->bounds.x + sl->pad, ty, max_w, hint, t->text_dim);
+    }
+    kbit_statusbar_end(ui);
 }
 
-static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
-                             kdown_state_t *st, int *dl_scroll_px,
-                             kdown_hit_t *hit) {
+static void render_downloads(kbit_ui_t *ui, kdown_state_t *st,
+                             int *dl_scroll_px, kdown_hit_t *hit) {
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
 
-    if (st->dl_count == 0) {
-        int mid_y = L->dl_list_y + L->dl_list_h / 2;
-        int max_w = c->w - 2 * L->pad_x;
-        draw_text_centered(c, mid_y - 38 * sc, max_w, "kdown", t->text_pri);
-        draw_text_centered(c, mid_y - 10 * sc, max_w,
-                           "Super+Alt+D in Firefox (video) \xC2\xB7 right-click link (file)",
-                           t->text_sec);
-        draw_text_centered(c, mid_y + 14 * sc, max_w,
-                           "Ctrl+V (paste) \xC2\xB7 s (rules, folders & privacy)",
-                           t->text_dim);
-        *dl_scroll_px = 0;
-        st->dl_scroll = 0;
+    kbit_body_begin(ui, "body", BOT_BAR_H, 0, 0);
+    kbit_layout_t *bl = &ui->stack[ui->stack_depth - 1];
+    if (bl->bounds.h <= 0 || bl->bounds.w <= 0) {
+        kbit_body_end(ui);
         return;
     }
 
-    if (L->dl_list_h <= 0 || c->w <= 0) return;
-
-    kbit_rect_t list_box = { 0, L->dl_list_y, c->w, L->dl_list_h };
-    kbit_rect_t prev_clip;
-    push_fixed_layout(ui, list_box, &prev_clip);
+    if (st->dl_count == 0) {
+        int top_pad = (bl->bounds.h / sc - 72) / 2;
+        if (top_pad > 0) kbit_spacer(ui, top_pad);
+        draw_center_text(ui, "kdown", 24, t->text_pri);
+        draw_center_text(ui, "Super+Alt+D in Firefox (video) \xC2\xB7 right-click link (file)",
+                         24, t->text_sec);
+        draw_center_text(ui, "Ctrl+V (paste) \xC2\xB7 s (rules, folders & privacy)",
+                         24, t->text_dim);
+        *dl_scroll_px = 0;
+        st->dl_scroll = 0;
+        kbit_body_end(ui);
+        return;
+    }
 
     kbit_scroll_state_t lst;
     memset(&lst, 0, sizeof(lst));
     lst.scroll_px = *dl_scroll_px;
     lst.selected_idx = (int)st->dl_sel;
-    kbit_scroll_list_begin(ui, "dl_list", &lst, (int)st->dl_count, DL_ROW_H, L->dl_list_h);
+    kbit_scroll_list_begin(ui, "dl_list", &lst, (int)st->dl_count, DL_ROW_H, 0);
 
-    /* Make list items children of dl_list so lint ignores intentional nesting */
     kbit_layout_t *cur_lay = &ui->stack[ui->stack_depth - 1];
     int saved_parent = cur_lay->node_idx;
     cur_lay->node_idx = lst.list_node_idx;
 
-    int vis = L->dl_row_h > 0 ? (L->dl_list_h / L->dl_row_h) : 0;
+    int pad_x = PAD_X * sc;
+    int rh = DL_ROW_H * sc;
+    int vis = rh > 0 ? (lst.list_rect.h / rh) : 0;
     if (vis < 1) vis = 1;
     int sb_reserve = (st->dl_count > (size_t)vis ||
-                      (int64_t)st->dl_count * L->dl_row_h > L->dl_list_h) ? 8 * sc : 0;
-    int content_r = c->w - L->pad_x - sb_reserve;
+                      (int64_t)st->dl_count * rh > lst.list_rect.h) ? 8 * sc : 0;
+    int content_r = lst.list_rect.x + lst.list_rect.w - pad_x - sb_reserve;
 
     for (int idx = lst.visible_first; idx < lst.visible_last; idx++) {
         size_t i = (size_t)idx;
-        int ry = lst.list_rect.y + idx * L->dl_row_h - lst.scroll_px;
-        int rh = L->dl_row_h;
+        int ry = lst.list_rect.y + idx * rh - lst.scroll_px;
         if (ry + rh <= lst.list_rect.y || ry >= lst.list_rect.y + lst.list_rect.h) continue;
 
         const kdown_dl_t *dl = &st->dls[i];
         bool selected = (i == st->dl_sel);
-        kbit_rect_t row_r = { 0, ry, c->w - sb_reserve, rh };
+        kbit_rect_t rr = { lst.list_rect.x, ry, lst.list_rect.w - sb_reserve, rh };
         int y2 = ry + 39 * sc;
-        kbit_rect_t row_hit_r = { 0, ry, c->w - sb_reserve, (y2 - ry) > 0 ? (y2 - ry - sc) : rh };
+        kbit_rect_t row_hit_r = { rr.x, rr.y, rr.w, (y2 - ry) > 0 ? (y2 - ry - sc) : rh };
 
         char id[32];
         snprintf(id, sizeof(id), "dl_row_%zu", i);
@@ -693,15 +526,13 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
                             (dl->filename[0] ? dl->filename :
                             (dl->url[0] ? dl->url : "Untitled"));
 
-        bool hov = reg_region_clipped(ui, id, title, row_hit_r, lst.list_rect,
-                                      false, hit, HIT_DL_ROW, (int)i);
-
+        bool hov = reg_hit(ui, id, title, row_hit_r, lst.list_rect, hit, HIT_DL_ROW, (int)i);
         if (selected) {
-            kbit_draw_rect(c, row_r, t->row_sel);
-            kbit_draw_vline(c, 0, ry, rh, t->accent, 2 * sc);
+            kbit_draw_rect(c, rr, t->row_sel);
+            kbit_draw_vline(c, rr.x, ry, rh, t->accent, 2 * sc);
         } else {
-            if (hov) kbit_draw_rect(c, row_r, t->row_hover);
-            kbit_draw_hline(c, L->pad_x, ry + rh - sc, content_r - L->pad_x, t->row_sep, sc);
+            if (hov) kbit_draw_rect(c, rr, t->row_hover);
+            kbit_draw_hline(c, rr.x + pad_x, ry + rh - sc, content_r - (rr.x + pad_x), t->row_sep, sc);
         }
 
         char status_buf[160];
@@ -749,9 +580,10 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
         }
 
         int y1 = ry + 8 * sc;
+        int lx = rr.x + pad_x;
         int status_w = kbit_font_text_width(status_buf, sc);
         int status_x = content_r - status_w;
-        if (status_x < L->pad_x) status_x = L->pad_x;
+        if (status_x < lx) status_x = lx;
         kbit_draw_text_clipped(c, status_x, y1, content_r - status_x, status_buf, status_col);
 
         char badge[40];
@@ -773,27 +605,25 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
         }
         int badge_w = kbit_font_text_width(badge, sc);
         int left_limit = status_x - 12 * sc;
-        int title_max_w = left_limit - L->pad_x - badge_w - 8 * sc;
+        int title_max_w = left_limit - lx - badge_w - 8 * sc;
         if (title_max_w > 0) {
-            int tx_end = kbit_draw_text_clipped(c, L->pad_x, y1, title_max_w, title, t->text_pri);
+            int tx_end = kbit_draw_text_clipped(c, lx, y1, title_max_w, title, t->text_pri);
             kbit_draw_text(c, tx_end + 8 * sc, y1, badge, t->text_sec);
-        } else if (left_limit > L->pad_x) {
-            kbit_draw_text_clipped(c, L->pad_x, y1, left_limit - L->pad_x, title, t->text_pri);
+        } else if (left_limit > lx) {
+            kbit_draw_text_clipped(c, lx, y1, left_limit - lx, title, t->text_pri);
         }
 
-        /* Pixel-sharp 6px progress bar */
         int bar_y = ry + 29 * sc;
         int bar_h = 6 * sc;
-        int bar_w = content_r - L->pad_x;
+        int bar_w = content_r - lx;
         if (bar_w > 0 && bar_y + bar_h <= ry + rh) {
-            kbit_draw_progress(c, (kbit_rect_t){ L->pad_x, bar_y, bar_w, bar_h },
+            kbit_draw_progress(c, (kbit_rect_t){ lx, bar_y, bar_w, bar_h },
                                pct / 100.0f, t->track_bg, fill_col);
         }
 
-        /* Line 2: selectable destination path / error + size */
         if (y2 + KBIT_FONT_H * sc <= ry + rh + 2 * sc) {
             int size_w = dl->size_str[0] ? kbit_font_text_width(dl->size_str, sc) : 0;
-            int meta_max = content_r - L->pad_x;
+            int meta_max = content_r - lx;
             if (size_w > 0 && size_w + 12 * sc < meta_max) {
                 kbit_draw_text(c, content_r - size_w, y2, dl->size_str, t->text_dim);
                 meta_max -= (size_w + 12 * sc);
@@ -801,7 +631,7 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
             if (meta_max > 0) {
                 char mid[32];
                 snprintf(mid, sizeof(mid), "dl_meta_%zu", i);
-                kbit_rect_t mbox = { L->pad_x, y2, meta_max, KBIT_FONT_H * sc };
+                kbit_rect_t mbox = { lx, y2, meta_max, KBIT_FONT_H * sc };
                 if (dl->status == DL_ERROR && dl->err_msg[0]) {
                     char err_line[KDOWN_MAX_TITLE + 16];
                     if (strncmp(dl->err_msg, "Error:", 6) == 0) {
@@ -809,7 +639,7 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
                     } else {
                         snprintf(err_line, sizeof(err_line), "Error: %s", dl->err_msg);
                     }
-                    place_selectable_label(ui, mid, mbox, lst.list_rect, err_line, t->prog_err);
+                    draw_sel_label_in(ui, mid, mbox, lst.list_rect, err_line, t->prog_err);
                 } else if (dl->dest_dir[0]) {
                     char short_dest[KDOWN_MAX_PATH];
                     char meta_line[KDOWN_MAX_PATH + KDOWN_MAX_RULE_LABEL + 16];
@@ -819,9 +649,9 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
                     } else {
                         snprintf(meta_line, sizeof(meta_line), "-> %s", short_dest);
                     }
-                    place_selectable_label(ui, mid, mbox, lst.list_rect, meta_line, t->text_dim);
+                    draw_sel_label_in(ui, mid, mbox, lst.list_rect, meta_line, t->text_dim);
                 } else if (dl->filename[0]) {
-                    place_selectable_label(ui, mid, mbox, lst.list_rect, dl->filename, t->text_dim);
+                    draw_sel_label_in(ui, mid, mbox, lst.list_rect, dl->filename, t->text_dim);
                 }
             }
         }
@@ -829,44 +659,50 @@ static void render_downloads(kbit_ui_t *ui, const ui_layout_t *L,
 
     cur_lay->node_idx = saved_parent;
     kbit_scroll_list_end(ui, &lst);
-    pop_fixed_layout(ui, prev_clip);
+    kbit_body_end(ui);
 
     *dl_scroll_px = lst.scroll_px;
-    st->dl_scroll = (L->dl_row_h > 0) ? (size_t)(lst.scroll_px / L->dl_row_h) : 0;
+    st->dl_scroll = (rh > 0) ? (size_t)(lst.scroll_px / rh) : 0;
 }
 
-static void render_probing(kbit_ui_t *ui, const ui_layout_t *L,
-                           const kdown_state_t *st, kdown_hit_t *hit) {
-    kbit_canvas_t *c = &ui->canvas;
+static void render_probing(kbit_ui_t *ui, const kdown_state_t *st, kdown_hit_t *hit) {
     const kbit_theme_t *t = &ui->theme;
-    int sc = c->scale;
-    int mid_y = L->canvas_y + L->canvas_h / 2;
-    int max_w = c->w - 4 * L->pad_x;
-    if (max_w < 0) max_w = c->w;
+    int sc = ui->canvas.scale;
+
+    kbit_body_begin(ui, "body", BOT_BAR_H, PAD_X, 6);
+    kbit_layout_t *bl = &ui->stack[ui->stack_depth - 1];
+    int top_pad = (bl->bounds.h / sc - 130) / 2;
+    if (top_pad > 0) kbit_spacer(ui, top_pad);
 
     if (st->tor_starting && !st->probe_err[0]) {
         char hdr[64];
         snprintf(hdr, sizeof(hdr), "Starting Tor (%d%%)...", st->tor_bootstrap_pct);
-        draw_text_centered(c, mid_y - 44 * sc, max_w, hdr, t->amber);
+        draw_center_text(ui, hdr, 24, t->amber);
     } else {
-        draw_text_centered(c, mid_y - 44 * sc, max_w, "Fetching videos...", t->text_pri);
+        draw_center_text(ui, "Fetching videos...", 24, t->text_pri);
     }
     if (st->probe_url[0]) {
-        place_text_centered_selectable(ui, "probe_url", mid_y - 16 * sc,
-                                       max_w, st->probe_url, t->text_sec);
+        draw_center_sel_label(ui, "probe_url", st->probe_url, 22, t->text_sec);
     }
     if (st->probe_err[0]) {
-        place_text_centered_selectable(ui, "probe_err", mid_y + 8 * sc,
-                                       max_w, st->probe_err, t->prog_err);
+        draw_center_sel_label(ui, "probe_err", st->probe_err, 22, t->prog_err);
     } else {
-        draw_text_centered(c, mid_y + 8 * sc, max_w, "Esc to cancel", t->text_dim);
+        draw_center_text(ui, "Esc to cancel", 22, t->text_dim);
     }
 
-    if (L->probe_cancel_btn.w > 0 && L->probe_cancel_btn.h > 0) {
-        bool hov = reg_region(ui, "btn_cancel", "Cancel", L->probe_cancel_btn, false,
-                              hit, HIT_CANCEL_BTN, 0);
-        draw_pill_btn(c, t, L->probe_cancel_btn, "Cancel", false, hov, false);
+    kbit_spacer(ui, 6);
+    int bw = kbit_measure_button_w(ui, "Cancel");
+    if (bl->bounds.w - 2 * bl->pad >= bw && bl->cur_y + 26 * sc <= bl->bounds.y + bl->bounds.h) {
+        kbit_row_begin(ui, "probe_btn_row", 26, 0);
+        kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
+        int pad = (rl->bounds.w - bw) / 2;
+        if (pad > 0) (void)kbit_alloc_rect(ui, pad, 24 * sc);
+        if (kbit_button(ui, "btn_cancel", "Cancel", KBIT_BTN_NORMAL)) {
+            record_hit(hit, HIT_CANCEL_BTN, 0);
+        }
+        kbit_row_end(ui);
     }
+    kbit_body_end(ui);
 }
 
 static const char *picker_resolved_dir(const kdown_state_t *st) {
@@ -882,176 +718,166 @@ static const char *picker_resolved_dir(const kdown_state_t *st) {
     return st->download_dir[0] ? st->download_dir : "~";
 }
 
-static void render_picker_footer(kbit_ui_t *ui, const ui_layout_t *L,
-                                 const kdown_state_t *st, const char *left_info,
-                                 bool dl_enabled, kdown_hit_t *hit) {
-    (void)st;
-    kbit_canvas_t *c = &ui->canvas;
+static void render_picker_footer(kbit_ui_t *ui, const char *left_info,
+                                 const char *dl_lbl, bool dl_enabled, kdown_hit_t *hit) {
     const kbit_theme_t *t = &ui->theme;
-    int sc = c->scale;
+    int sc = ui->canvas.scale;
 
-    kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_act_y, c->w, L->pick_act_h }, t->sub_bg);
-    kbit_draw_hline(c, 0, L->pick_act_y, c->w, t->hairline, sc);
-
-    int aty = L->pick_act_y + (L->pick_act_h - KBIT_FONT_H * sc) / 2;
-    int right_edge = L->cancel_btn.w > 0 ? L->cancel_btn.x :
-                     (L->dl_btn.w > 0 ? L->dl_btn.x : c->w - L->pad_x);
-    int info_max = right_edge - L->pad_x - 10 * sc;
-    if (info_max > 0 && left_info && left_info[0]) {
-        kbit_draw_text_clipped(c, L->pad_x, aty, info_max, left_info, t->text_sec);
+    kbit_row_begin(ui, "picker_act_row", PICKER_ACT_H, 8);
+    draw_bar_strip(ui, false, true);
+    kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
+    rl->cur_x += PAD_X * sc;
+    int can_w = kbit_measure_button_w(ui, "Cancel");
+    int dl_w = kbit_measure_button_w(ui, dl_lbl);
+    int btns_w = can_w + dl_w + 8 * sc + PAD_X * sc;
+    int info_w = (rl->bounds.x + rl->bounds.w) - rl->cur_x - btns_w - rl->gap;
+    if (info_w > 0 && left_info && left_info[0]) {
+        kbit_rect_t ir = kbit_alloc_rect(ui, info_w, PICKER_ACT_H * sc);
+        kbit_draw_text_clipped(&ui->canvas, ir.x, ir.y + (ir.h - KBIT_FONT_H * sc) / 2,
+                               ir.w, left_info, t->text_sec);
     }
-
-    if (L->cancel_btn.w > 0 && L->cancel_btn.h > 0) {
-        bool hov = reg_region(ui, "btn_cancel", "Cancel", L->cancel_btn, false,
-                              hit, HIT_CANCEL_BTN, 0);
-        draw_pill_btn(c, t, L->cancel_btn, "Cancel", false, hov, false);
+    if ((rl->bounds.x + rl->bounds.w) - rl->cur_x >= btns_w) {
+        kbit_spacer_flex(ui, btns_w);
+        if (kbit_button(ui, "btn_cancel", "Cancel", KBIT_BTN_NORMAL)) {
+            record_hit(hit, HIT_CANCEL_BTN, 0);
+        }
+        if (kbit_button(ui, "btn_download", dl_lbl,
+                        dl_enabled ? KBIT_BTN_PRIMARY : KBIT_BTN_DISABLED)) {
+            record_hit(hit, HIT_DOWNLOAD_BTN, 0);
+        }
     }
-    if (L->dl_btn.w > 0 && L->dl_btn.h > 0) {
-        bool hov = reg_region(ui, "btn_download", "Download", L->dl_btn, false,
-                              hit, HIT_DOWNLOAD_BTN, 0);
-        draw_pill_btn(c, t, L->dl_btn, "Download", dl_enabled, hov, !dl_enabled);
-    }
+    kbit_row_end(ui);
 }
 
-static void render_picker_file(kbit_ui_t *ui, const ui_layout_t *L,
-                               const kdown_state_t *st, char *edit_buf,
-                               size_t edit_cap, kdown_hit_t *hit) {
-    kbit_canvas_t *c = &ui->canvas;
+static void file_sel_row(kbit_ui_t *ui, const char *row_id, const char *val_id,
+                         const char *label, const char *value, uint32_t col,
+                         bool divider) {
+    kbit_row_begin(ui, row_id, FILE_ROW_H, 8);
+    draw_row_label(ui, label, 84, FILE_ROW_H, ui->theme.text_dim);
+    kbit_layout_t *r = &ui->stack[ui->stack_depth - 1];
+    int vw = (r->bounds.x + r->bounds.w) - r->cur_x;
+    if (vw > 0) {
+        kbit_rect_t vr = kbit_alloc_rect(ui, vw, FILE_ROW_H * ui->canvas.scale);
+        draw_sel_label_in(ui, val_id, vr, r->bounds, value, col);
+    }
+    kbit_row_end(ui);
+    if (divider) kbit_divider(ui);
+}
+
+static void render_picker_file(kbit_ui_t *ui, const kdown_state_t *st,
+                               char *edit_buf, size_t edit_cap, kdown_hit_t *hit) {
     const kbit_theme_t *t = &ui->theme;
-    int sc = c->scale;
-    kbit_rect_t vp = { 0, L->cand_list_y, c->w, L->cand_list_h };
+    int sc = ui->canvas.scale;
 
-    kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_hdr_y, c->w, L->pick_hdr_h }, t->sub_bg);
-    kbit_draw_hline(c, 0, L->pick_hdr_y + L->pick_hdr_h - sc, c->w, t->hairline, sc);
-
-    int hty = L->pick_hdr_y + (L->pick_hdr_h - KBIT_FONT_H * sc) / 2;
-    const char *file_tag = "[FILE]";
-    int tag_w = kbit_font_text_width(file_tag, sc);
-    int hdr_max = c->w - 2 * L->pad_x - tag_w - 12 * sc;
-    if (hdr_max > 0) {
-        kbit_draw_text_clipped(c, L->pad_x, hty, hdr_max, "Confirm file download", t->text_pri);
-        kbit_draw_text(c, c->w - L->pad_x - tag_w, hty, file_tag, t->text_sec);
-    } else {
-        kbit_draw_text_clipped(c, L->pad_x, hty, c->w - 2 * L->pad_x,
-                               "Confirm file download", t->text_pri);
+    kbit_body_begin(ui, "body", BOT_BAR_H, 0, 0);
+    kbit_layout_t *bl = &ui->stack[ui->stack_depth - 1];
+    if (bl->bounds.h < (PICKER_FILE_HDR_H + PICKER_ACT_H) * sc) {
+        kbit_body_end(ui);
+        return;
     }
 
+    kbit_row_begin(ui, "file_hdr_row", PICKER_FILE_HDR_H, 8);
+    draw_bar_strip(ui, true, false);
+    kbit_layout_t *hl = &ui->stack[ui->stack_depth - 1];
+    hl->cur_x += PAD_X * sc;
+    kbit_label(ui, "file_hdr_title", "Confirm file download", t->text_pri);
+    int tag_w = kbit_measure_badge_w(ui, "[FILE]");
+    if (hl->cur_x + tag_w + PAD_X * sc <= hl->bounds.x + hl->bounds.w) {
+        kbit_spacer_flex(ui, tag_w + PAD_X * sc);
+        (void)kbit_badge(ui, "file_hdr_badge", "[FILE]", t->text_sec, t->pill_bg, t->pill_bdr, false);
+    }
+    kbit_row_end(ui);
+
+    int form_h = bl->bounds.h - (PICKER_FILE_HDR_H + PICKER_ACT_H) * sc;
+    kbit_panel_begin(ui, "file_form", 0, form_h, PAD_X, 0, t->bg, t->bg);
     const kdown_candidate_t *cand = (st->cand_count > 0) ? &st->cands[0] : NULL;
-    int row_h = FILE_ROW_H * sc;
-    int y = L->cand_list_y + 12 * sc;
-    int label_col = 92 * sc;
-    int val_x = L->pad_x + label_col;
-    int content_r = c->w - L->pad_x;
-    int val_max = content_r - val_x;
+    int lbl_w = 84;
 
     if (!cand) {
-        int mid_y = L->cand_list_y + (L->cand_list_h - KBIT_FONT_H * sc) / 2;
-        draw_text_centered(c, mid_y, c->w - 2 * L->pad_x, "No file selected", t->text_sec);
-    } else if (val_max > 0) {
+        draw_center_text(ui, "No file selected", 24, t->text_sec);
+    } else if (form_h >= 40 * sc) {
         const char *fname = cand->filename[0] ? cand->filename :
                             (cand->title[0] ? cand->title : cand->url);
         const char *rl = cand->rule_label[0] ? cand->rule_label : "Default";
 
-        /* Row 0: Editable filename + Rename button */
-        if (y + row_h <= L->pick_act_y) {
-            int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
-            kbit_draw_text(c, L->pad_x, ty, "File", t->text_dim);
-            if (st->edit_target == EDIT_PICKER_NAME) {
-                place_text_input(ui, "edit_picker_name", L->file_name_box,
-                                 edit_buf, edit_cap, NULL, st->edit_suffix, true, hit);
-            } else {
-                int name_max = val_max;
-                if (L->picker_name_btn.w > 0) {
-                    name_max = L->picker_name_btn.x - val_x - 10 * sc;
-                    bool hov = reg_region(ui, "btn_picker_name", "Rename (n)",
-                                          L->picker_name_btn, false, hit, HIT_PICKER_NAME_BTN, 0);
-                    draw_pill_btn(c, t, L->picker_name_btn, "Rename (n)", false, hov, false);
-                }
-                if (name_max > 0) {
-                    place_selectable_label(ui, "file_name",
-                                           (kbit_rect_t){ val_x, y, name_max, row_h },
-                                           vp, fname, t->text_pri);
+        kbit_row_begin(ui, "file_row_name", FILE_ROW_H, 8);
+        draw_row_label(ui, "File", lbl_w, FILE_ROW_H, t->text_dim);
+        if (st->edit_target == EDIT_PICKER_NAME) {
+            run_text_input(ui, "edit_picker_name", edit_buf, edit_cap, 0,
+                           NULL, st->edit_suffix, true, false, hit, HIT_EDIT_SUBMIT);
+        } else {
+            int btn_w = kbit_measure_button_w(ui, "Rename (n)");
+            kbit_layout_t *r0 = &ui->stack[ui->stack_depth - 1];
+            int nw = (r0->bounds.x + r0->bounds.w) - r0->cur_x - btn_w - r0->gap;
+            if (nw > 0) {
+                kbit_rect_t nr = kbit_alloc_rect(ui, nw, FILE_ROW_H * sc);
+                draw_sel_label_in(ui, "file_name", nr, r0->bounds, fname, t->text_pri);
+            }
+            if ((r0->bounds.x + r0->bounds.w) - r0->cur_x >= btn_w) {
+                kbit_spacer_flex(ui, btn_w);
+                if (kbit_button(ui, "btn_picker_name", "Rename (n)", KBIT_BTN_NORMAL)) {
+                    record_hit(hit, HIT_PICKER_NAME_BTN, 0);
                 }
             }
-            kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
         }
-        y += row_h;
+        kbit_row_end(ui);
+        kbit_divider(ui);
 
-        /* Rows 1..2: Selectable URL, Rule */
-        const char *labels[2] = { "URL", "Rule" };
-        const char *ids[2]    = { "file_url", "file_rule" };
-        const char *vals[2]   = { cand->url, rl };
-        for (int r = 0; r < 2; r++) {
-            if (y + row_h <= L->pick_act_y) {
-                int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
-                kbit_draw_text(c, L->pad_x, ty, labels[r], t->text_dim);
-                place_selectable_label(ui, ids[r],
-                                       (kbit_rect_t){ val_x, y, val_max, row_h },
-                                       vp, vals[r], t->text_sec);
-                kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
-            }
-            y += row_h;
-        }
+        file_sel_row(ui, "file_row_url", "file_url", "URL", cand->url, t->text_sec, true);
+        file_sel_row(ui, "file_row_rule", "file_rule", "Rule", rl, t->text_sec, true);
 
-        /* Row 3: Resolved destination folder + override button */
-        if (y + row_h <= L->pick_act_y) {
-            int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
-            kbit_draw_text(c, L->pad_x, ty, "Folder", t->text_dim);
-            if (st->edit_target == EDIT_PICKER_DIR) {
-                place_text_input(ui, "edit_picker_dir", L->file_dir_box,
-                                 edit_buf, edit_cap, NULL, NULL, false, hit);
-            } else {
-                char short_dir[KDOWN_MAX_PATH];
-                char dest_line[KDOWN_MAX_PATH + 8];
-                shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
-                snprintf(dest_line, sizeof(dest_line), "-> %s", short_dir);
-                int path_max = val_max;
-                if (L->picker_dir_btn.w > 0) {
-                    path_max = L->picker_dir_btn.x - val_x - 10 * sc;
-                    bool hov = reg_region(ui, "btn_picker_dir", "Change (d)",
-                                          L->picker_dir_btn, false, hit, HIT_PICKER_DIR_BTN, 0);
-                    draw_pill_btn(c, t, L->picker_dir_btn, "Change (d)", false, hov, false);
-                }
-                if (path_max > 0) {
-                    place_selectable_label(ui, "file_folder",
-                                           (kbit_rect_t){ val_x, y, path_max, row_h },
-                                           vp, dest_line, t->text_pri);
+        kbit_row_begin(ui, "file_row_dir", FILE_ROW_H, 8);
+        draw_row_label(ui, "Folder", lbl_w, FILE_ROW_H, t->text_dim);
+        if (st->edit_target == EDIT_PICKER_DIR) {
+            run_text_input(ui, "edit_picker_dir", edit_buf, edit_cap, 0,
+                           NULL, NULL, false, false, hit, HIT_EDIT_SUBMIT);
+        } else {
+            char short_dir[KDOWN_MAX_PATH];
+            char dest_line[KDOWN_MAX_PATH + 8];
+            shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
+            snprintf(dest_line, sizeof(dest_line), "-> %s", short_dir);
+            int btn_w = kbit_measure_button_w(ui, "Change (d)");
+            kbit_layout_t *r3 = &ui->stack[ui->stack_depth - 1];
+            int pw = (r3->bounds.x + r3->bounds.w) - r3->cur_x - btn_w - r3->gap;
+            if (pw > 0) {
+                kbit_rect_t pr = kbit_alloc_rect(ui, pw, FILE_ROW_H * sc);
+                draw_sel_label_in(ui, "file_folder", pr, r3->bounds, dest_line, t->text_pri);
+            }
+            if ((r3->bounds.x + r3->bounds.w) - r3->cur_x >= btn_w) {
+                kbit_spacer_flex(ui, btn_w);
+                if (kbit_button(ui, "btn_picker_dir", "Change (d)", KBIT_BTN_NORMAL)) {
+                    record_hit(hit, HIT_PICKER_DIR_BTN, 0);
                 }
             }
-            kbit_draw_hline(c, L->pad_x, y + row_h - sc, content_r - L->pad_x, t->row_sep, sc);
         }
-        y += row_h;
+        kbit_row_end(ui);
+        kbit_divider(ui);
 
-        /* Row 4: Privacy status */
-        if (y + row_h <= L->pick_act_y) {
-            int ty = y + (row_h - KBIT_FONT_H * sc) / 2;
-            kbit_draw_text(c, L->pad_x, ty, "Privacy", t->text_dim);
-            privacy_badge_t pb = compute_privacy_badge(t, st);
-            char priv_line[160];
-            const char *mlbl = kdown_privacy_label(st->settings.privacy.mode);
-            if (st->settings.privacy.mode == PRIV_TOR ||
-                st->settings.privacy.mode == PRIV_PROXY) {
-                const char *st_str = st->privacy_proxy_ok ? "active" :
-                    (st->settings.privacy.strict_privacy ? "unreachable (blocked)" : "unreachable");
-                snprintf(priv_line, sizeof(priv_line), "%s  %s - %s%s",
-                         pb.label, mlbl, st_str,
-                         st->settings.privacy.https_only ? "  [HTTPS-only]" : "");
-            } else {
-                snprintf(priv_line, sizeof(priv_line), "%s  %s%s",
-                         pb.label, mlbl,
-                         st->settings.privacy.https_only ? "  [HTTPS-only]" : "");
-            }
-            place_selectable_label(ui, "file_privacy",
-                                   (kbit_rect_t){ val_x, y, val_max, row_h },
-                                   vp, priv_line, pb.fg);
+        privacy_badge_t pb = compute_privacy_badge(t, st);
+        char priv_line[160];
+        const char *mlbl = kdown_privacy_label(st->settings.privacy.mode);
+        if (st->settings.privacy.mode == PRIV_TOR ||
+            st->settings.privacy.mode == PRIV_PROXY) {
+            const char *st_str = st->privacy_proxy_ok ? "active" :
+                (st->settings.privacy.strict_privacy ? "unreachable (blocked)" : "unreachable");
+            snprintf(priv_line, sizeof(priv_line), "%s  %s - %s%s",
+                     pb.label, mlbl, st_str,
+                     st->settings.privacy.https_only ? "  [HTTPS-only]" : "");
+        } else {
+            snprintf(priv_line, sizeof(priv_line), "%s  %s%s",
+                     pb.label, mlbl,
+                     st->settings.privacy.https_only ? "  [HTTPS-only]" : "");
         }
+        file_sel_row(ui, "file_row_priv", "file_privacy", "Privacy", priv_line, pb.fg, false);
     }
+    kbit_panel_end(ui);
 
     char short_dir[KDOWN_MAX_PATH];
     char info[KDOWN_MAX_PATH + 16];
     shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
     snprintf(info, sizeof(info), "-> %s", short_dir);
-    render_picker_footer(ui, L, st, info, st->cand_count > 0, hit);
+    render_picker_footer(ui, info, "Download", st->cand_count > 0, hit);
+    kbit_body_end(ui);
 }
 
 static bool str_contains_ci(const char *hay, const char *needle) {
@@ -1113,46 +939,8 @@ static void format_bytes_human(uint64_t bytes, char *out, size_t cap) {
     }
 }
 
-static int draw_micro_badge(kbit_canvas_t *c, int x, int y, int max_x,
-                            const char *text, uint32_t fg, uint32_t bg, uint32_t bdr) {
-    if (!text || !text[0] || x >= max_x) return x;
-    int sc = c->scale;
-    int pad = 4 * sc;
-    int tw = kbit_font_text_width(text, sc);
-    int bw = tw + 2 * pad;
-    int bh = KBIT_FONT_H * sc + 2 * sc;
-    if (x + bw > max_x) return x;
-    kbit_rect_t r = { x, y, bw, bh };
-    kbit_draw_rect(c, r, bg);
-    kbit_draw_rect_outline(c, r, bdr, sc);
-    kbit_draw_text(c, x + pad, y + sc, text, fg);
-    return x + bw + 4 * sc;
-}
-
-static void picker_form_label(kbit_ui_t *ui, const char *text,
-                              int w_log, int h_log, uint32_t color) {
-    int sc = ui->canvas.scale;
-    kbit_rect_t r = kbit_alloc_rect(ui, w_log * sc, h_log * sc);
-    if (r.w <= 0 || r.h <= 0 || !text) return;
-    int ty = r.y + (r.h - KBIT_FONT_H * sc) / 2;
-    kbit_draw_text_clipped(&ui->canvas, r.x, ty, r.w, text, color);
-}
-
-static bool picker_inline_pill(kbit_ui_t *ui, const char *id, const char *label,
-                               bool active, bool disabled, const char *tooltip) {
-    kbit_btn_style_t st = disabled ? KBIT_BTN_DISABLED
-                        : (active ? KBIT_BTN_ACTIVE : KBIT_BTN_NORMAL);
-    bool clicked = kbit_button(ui, id, label, st);
-    if (tooltip && tooltip[0]) {
-        const kbit_node_t *n = kbit_ui_find_node(ui, id);
-        if (n) kbit_tooltip(ui, n->rect, tooltip);
-    }
-    return disabled ? false : clicked;
-}
-
 static void picker_cand_stem_and_suffix(const kdown_candidate_t *cand,
-                                        kdown_quality_t active_q,
-                                        const kdown_effective_opts_t *peff,
+                                        const picker_opts_t *po,
                                         char *stem, size_t stem_cap,
                                         char *suf, size_t suf_cap) {
     if (stem && stem_cap > 0) stem[0] = '\0';
@@ -1162,11 +950,9 @@ static void picker_cand_stem_and_suffix(const kdown_candidate_t *cand,
     const char *base = cand->filename[0] ? cand->filename : cand->title;
     kdown_dl_opts_t opts;
     kdown_dl_opts_default(&opts);
-    if (peff) {
-        opts.video_fmt = peff->video_fmt;
-        opts.audio_fmt = peff->audio_fmt;
-    }
-    ytdlp_candidate_rename_suffix_ex(cand, active_q, &opts, suf, suf_cap);
+    opts.video_fmt = po->peff.video_fmt;
+    opts.audio_fmt = po->peff.audio_fmt;
+    ytdlp_candidate_rename_suffix_ex(cand, po->active_q, &opts, suf, suf_cap);
     if (!base || !base[0]) return;
 
     size_t bl = strlen(base);
@@ -1178,8 +964,7 @@ static void picker_cand_stem_and_suffix(const kdown_candidate_t *cand,
     }
 }
 
-static void picker_format_preview_path(const kdown_state_t *st,
-                                       const ui_layout_t *L,
+static void picker_format_preview_path(const kdown_state_t *st, const picker_opts_t *po,
                                        char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -1203,16 +988,14 @@ static void picker_format_preview_path(const kdown_state_t *st,
     if (single) {
         char stem[KDOWN_MAX_TITLE];
         char suf[KDOWN_MAX_EXT + 2];
-        picker_cand_stem_and_suffix(single, L->active_q, &L->peff,
-                                    stem, sizeof(stem), suf, sizeof(suf));
+        picker_cand_stem_and_suffix(single, po, stem, sizeof(stem), suf, sizeof(suf));
         size_t dl = strlen(short_dir);
         const char *sep = (dl > 0 && short_dir[dl - 1] == '/') ? "" : "/";
-        snprintf(out, cap, "-> %s%s%s%s",
-                 short_dir, sep, stem[0] ? stem : "video", suf);
+        snprintf(out, cap, "-> %s%s%s%s", short_dir, sep, stem[0] ? stem : "video", suf);
     } else if (sel_cnt > 1) {
-        const char *ext = (L->active_q == QUAL_AUDIO)
-            ? kdown_audio_fmt_ext(L->peff.audio_fmt)
-            : kdown_video_fmt_ext(L->peff.video_fmt);
+        const char *ext = (po->active_q == QUAL_AUDIO)
+            ? kdown_audio_fmt_ext(po->peff.audio_fmt)
+            : kdown_video_fmt_ext(po->peff.video_fmt);
         if (ext && ext[0]) {
             snprintf(out, cap, "-> %s  (%zu files \xC2\xB7 .%s)", short_dir, sel_cnt, ext);
         } else {
@@ -1224,7 +1007,6 @@ static void picker_format_preview_path(const kdown_state_t *st,
 }
 
 static uint64_t picker_selected_size_bytes(const kdown_state_t *st) {
-    if (!st) return 0;
     uint64_t total = 0;
     for (size_t i = 0; i < st->cand_count; i++) {
         if (st->cands[i].selected) total += st->cands[i].filesize_bytes;
@@ -1241,10 +1023,9 @@ static void picker_render_cand_list(kbit_ui_t *ui, kdown_state_t *st,
 
     if (st->cand_count == 0) {
         kbit_layout_t *lay = &ui->stack[ui->stack_depth - 1];
-        int mid_y = lay->bounds.y + (lay->bounds.h - KBIT_FONT_H * sc) / 2;
-        int tw = kbit_font_text_width("No videos found", sc);
-        kbit_draw_text_clipped(c, lay->bounds.x + (lay->bounds.w - tw) / 2,
-                               mid_y, lay->bounds.w, "No videos found", t->text_sec);
+        int top_pad = (lay->bounds.h / sc - 24) / 2;
+        if (top_pad > 0) kbit_spacer(ui, top_pad);
+        draw_center_text(ui, "No videos found", 24, t->text_sec);
         *cand_scroll_px = 0;
         st->cand_scroll = 0;
         return;
@@ -1288,8 +1069,6 @@ static void picker_render_cand_list(kbit_ui_t *ui, kdown_state_t *st,
     cur_lay->node_idx = lst.list_node_idx;
 
     int row_h = CAND_ROW_H * sc;
-    int vis_rows = row_h > 0 ? (lst.list_rect.h / row_h) : 0;
-    if (vis_rows < 1) vis_rows = 1;
     int sb_reserve = ((int64_t)vis_cnt * row_h > lst.list_rect.h) ? 8 * sc : 0;
     int lx = lst.list_rect.x;
     int row_w = lst.list_rect.w - sb_reserve;
@@ -1306,7 +1085,7 @@ static void picker_render_cand_list(kbit_ui_t *ui, kdown_state_t *st,
         bool focused = (i == st->cand_sel);
         const char *title = cand->title[0] ? cand->title : cand->url;
 
-        kbit_rect_t row_r = { lx, ry, row_w, row_h };
+        kbit_rect_t rr = { lx, ry, row_w, row_h };
         kbit_rect_t chk_r = { lx + pad_x - 3 * sc, ry + 5 * sc, chk_w + 6 * sc, 20 * sc };
         int body_x = chk_r.x + chk_r.w + 2 * sc;
         kbit_rect_t body_r = { body_x, ry, (lx + row_w) - body_x, row_h };
@@ -1314,23 +1093,21 @@ static void picker_render_cand_list(kbit_ui_t *ui, kdown_state_t *st,
         char chkid[32], cid[32];
         snprintf(chkid, sizeof(chkid), "cand_chk_%zu", i);
         snprintf(cid, sizeof(cid), "cand_row_%zu", i);
-        bool chk_hov = reg_region_clipped(ui, chkid, cand->selected ? "[x]" : "[ ]",
-                                          chk_r, lst.list_rect, false, hit, HIT_CAND_CHECK, (int)i);
-        bool row_hov = reg_region_clipped(ui, cid, title, body_r, lst.list_rect,
-                                          false, hit, HIT_CAND_ROW, (int)i);
+        bool chk_hov = reg_hit(ui, chkid, cand->selected ? "[x]" : "[ ]",
+                               chk_r, lst.list_rect, hit, HIT_CAND_CHECK, (int)i);
+        bool row_hov = reg_hit(ui, cid, title, body_r, lst.list_rect,
+                               hit, HIT_CAND_ROW, (int)i);
 
         if (focused) {
-            kbit_draw_rect(c, row_r, t->row_sel);
+            kbit_draw_rect(c, rr, t->row_sel);
             kbit_draw_vline(c, lx, ry, row_h, t->accent, 2 * sc);
         } else {
-            if (row_hov || chk_hov) kbit_draw_rect(c, row_r, t->row_hover);
+            if (row_hov || chk_hov) kbit_draw_rect(c, rr, t->row_hover);
             kbit_draw_hline(c, lx + pad_x, ry + row_h - sc, row_w - 2 * pad_x, t->row_sep, sc);
         }
 
         int y1 = ry + 7 * sc;
         int y2 = ry + 26 * sc;
-        int y3 = ry + 43 * sc;
-
         uint32_t chk_col = cand->selected ? t->accent : (chk_hov ? t->text_pri : t->text_dim);
         kbit_draw_text(c, lx + pad_x, y1, cand->selected ? "[x]" : "[ ]", chk_col);
 
@@ -1346,49 +1123,38 @@ static void picker_render_cand_list(kbit_ui_t *ui, kdown_state_t *st,
                                    cand->selected ? t->text_pri : t->text_sec);
         }
 
-        /* Compact 2nd line: resolution/codec/fps/size + 3rd-row micro-badges if tall */
-        int detail_r = content_r;
         int bx = text_x;
-        if (y3 + KBIT_FONT_H * sc <= ry + row_h + 2 * sc) {
-            /* Put detail line on row 2 and micro-badges cleanly inline below/right */
-            char detail[256];
-            ytdlp_format_candidate_detail(cand, detail, sizeof(detail));
-            if (detail[0] && text_x < detail_r) {
-                kbit_draw_text_clipped(c, text_x, y2, detail_r - text_x, detail, t->text_dim);
-            }
-        } else {
-            int badge_y = y2 - sc;
-            if (cand->max_height >= 2160) {
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, "4K", t->accent, t->pill_bg, t->pill_bdr);
-            } else if (cand->max_height >= 1440) {
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, "1440p", t->text_pri, t->pill_bg, t->pill_bdr);
-            } else if (cand->max_height >= 1080) {
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, "1080p", t->text_sec, t->pill_bg, t->pill_bdr);
-            } else if (cand->max_height >= 720) {
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, "720p", t->text_sec, t->pill_bg, t->pill_bdr);
-            } else if (ytdlp_candidate_is_audio_only(cand)) {
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, "AUDIO", t->amber, t->amber_bg, t->amber_bdr);
-            }
-            if (cand->has_manual_subs) {
-                char sb[32];
-                if (cand->manual_total > 1) snprintf(sb, sizeof(sb), "SUB:%zu", cand->manual_total);
-                else snprintf(sb, sizeof(sb), "SUB");
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, sb, t->green, t->green_bg, t->green_bdr);
-            } else if (cand->has_auto_subs) {
-                bx = draw_micro_badge(c, bx, badge_y, detail_r, "CC", t->text_sec, t->pill_bg, t->pill_bdr);
-            }
-            if (cand->size_str[0] && bx + kbit_font_text_width(cand->size_str, sc) + 8 * sc <= detail_r) {
-                kbit_draw_text(c, bx + 2 * sc, y2, cand->size_str, t->text_dim);
-                bx += kbit_font_text_width(cand->size_str, sc) + 10 * sc;
-            }
-            const char *stag = cand_source_tag(cand->source);
-            int sw = kbit_font_text_width(stag, sc) + 8 * sc;
-            if (bx + sw <= detail_r) {
-                uint32_t sfg = (cand->source == CAND_SRC_YTDLP) ? t->text_sec : t->amber;
-                uint32_t sbg = (cand->source == CAND_SRC_YTDLP) ? t->pill_bg : t->amber_bg;
-                uint32_t sbdr = (cand->source == CAND_SRC_YTDLP) ? t->pill_bdr : t->amber_bdr;
-                (void)draw_micro_badge(c, detail_r - sw, badge_y, detail_r, stag, sfg, sbg, sbdr);
-            }
+        int badge_y = y2 - sc;
+        if (cand->max_height >= 2160) {
+            bx = draw_micro_badge(c, bx, badge_y, content_r, "4K", t->accent, t->pill_bg, t->pill_bdr);
+        } else if (cand->max_height >= 1440) {
+            bx = draw_micro_badge(c, bx, badge_y, content_r, "1440p", t->text_pri, t->pill_bg, t->pill_bdr);
+        } else if (cand->max_height >= 1080) {
+            bx = draw_micro_badge(c, bx, badge_y, content_r, "1080p", t->text_sec, t->pill_bg, t->pill_bdr);
+        } else if (cand->max_height >= 720) {
+            bx = draw_micro_badge(c, bx, badge_y, content_r, "720p", t->text_sec, t->pill_bg, t->pill_bdr);
+        } else if (ytdlp_candidate_is_audio_only(cand)) {
+            bx = draw_micro_badge(c, bx, badge_y, content_r, "AUDIO", t->amber, t->amber_bg, t->amber_bdr);
+        }
+        if (cand->has_manual_subs) {
+            char sb[32];
+            if (cand->manual_total > 1) snprintf(sb, sizeof(sb), "SUB:%zu", cand->manual_total);
+            else snprintf(sb, sizeof(sb), "SUB");
+            bx = draw_micro_badge(c, bx, badge_y, content_r, sb, t->green, t->green_bg, t->green_bdr);
+        } else if (cand->has_auto_subs) {
+            bx = draw_micro_badge(c, bx, badge_y, content_r, "CC", t->text_sec, t->pill_bg, t->pill_bdr);
+        }
+        if (cand->size_str[0] && bx + kbit_font_text_width(cand->size_str, sc) + 8 * sc <= content_r) {
+            kbit_draw_text(c, bx + 2 * sc, y2, cand->size_str, t->text_dim);
+            bx += kbit_font_text_width(cand->size_str, sc) + 10 * sc;
+        }
+        const char *stag = cand_source_tag(cand->source);
+        int sw = kbit_font_text_width(stag, sc) + 8 * sc;
+        if (bx + sw <= content_r) {
+            uint32_t sfg = (cand->source == CAND_SRC_YTDLP) ? t->text_sec : t->amber;
+            uint32_t sbg = (cand->source == CAND_SRC_YTDLP) ? t->pill_bg : t->amber_bg;
+            uint32_t sbdr = (cand->source == CAND_SRC_YTDLP) ? t->pill_bdr : t->amber_bdr;
+            (void)draw_micro_badge(c, content_r - sw, badge_y, content_r, stag, sfg, sbg, sbdr);
         }
     }
 
@@ -1410,11 +1176,12 @@ static void picker_render_single_card(kbit_ui_t *ui, kdown_state_t *st, kdown_hi
         const char *clbl = cand->selected ? "[x] Include" : "[ ] Include";
         int cw = kbit_font_text_width(clbl, sc) + 8 * sc;
         kbit_rect_t cr = kbit_alloc_rect(ui, cw, 22 * sc);
-        bool hov = reg_region(ui, "cand_chk_0", clbl, cr, false, hit, HIT_CAND_CHECK, 0);
+        bool hov = reg_hit(ui, "cand_chk_0", clbl, cr, ui->stack[ui->stack_depth - 1].bounds,
+                           hit, HIT_CAND_CHECK, 0);
         if (hov) kbit_draw_rect(&ui->canvas, cr, t->row_hover);
         int cy = cr.y + (cr.h - KBIT_FONT_H * sc) / 2;
-        const char *mark = cand->selected ? "[x]" : "[ ]";
-        int cx = kbit_draw_text(&ui->canvas, cr.x + 2 * sc, cy, mark,
+        int cx = kbit_draw_text(&ui->canvas, cr.x + 2 * sc, cy,
+                                cand->selected ? "[x]" : "[ ]",
                                 cand->selected ? t->accent : (hov ? t->text_pri : t->text_dim));
         kbit_draw_text(&ui->canvas, cx + 8 * sc, cy, "Include",
                        cand->selected ? t->text_pri : t->text_sec);
@@ -1430,7 +1197,8 @@ static void picker_render_single_card(kbit_ui_t *ui, kdown_state_t *st, kdown_hi
     const char *title = cand->title[0] ? cand->title : cand->url;
     kbit_rect_t tr = kbit_alloc_rect(ui, 0, 22 * sc);
     if (tr.w > 0 && tr.h > 0) {
-        bool hov = reg_region(ui, "cand_row_0", title, tr, false, hit, HIT_CAND_ROW, 0);
+        bool hov = reg_hit(ui, "cand_row_0", title, tr, ui->stack[ui->stack_depth - 1].bounds,
+                           hit, HIT_CAND_ROW, 0);
         if (hov) kbit_draw_rect(&ui->canvas, tr, t->row_hover);
         kbit_draw_text_clipped(&ui->canvas, tr.x, tr.y + (tr.h - KBIT_FONT_H * sc) / 2,
                                tr.w, title, t->text_pri);
@@ -1438,22 +1206,17 @@ static void picker_render_single_card(kbit_ui_t *ui, kdown_state_t *st, kdown_hi
 
     kbit_divider(ui);
 
-    /* Clean key-value metadata rows */
     if (cand->duration[0]) {
         (void)kbit_kv_row(ui, "kv_dur", "Duration", cand->duration, t->text_pri, false);
     }
     if (cand->format_summary[0] && strcasecmp(cand->format_summary, "NA") != 0) {
         char res[80];
-        if (cand->max_height >= 2160) {
-            snprintf(res, sizeof(res), "%s (4K)", cand->format_summary);
-        } else {
-            snprintf(res, sizeof(res), "%s", cand->format_summary);
-        }
+        if (cand->max_height >= 2160) snprintf(res, sizeof(res), "%s (4K)", cand->format_summary);
+        else snprintf(res, sizeof(res), "%s", cand->format_summary);
         (void)kbit_kv_row(ui, "kv_res", "Quality", res, t->text_pri, false);
     }
     {
-        char stream[96];
-        stream[0] = '\0';
+        char stream[96] = {0};
         size_t pos = 0;
         if (cand->fps > 0) {
             pos += (size_t)snprintf(stream + pos, sizeof(stream) - pos, "%dfps", cand->fps);
@@ -1473,9 +1236,7 @@ static void picker_render_single_card(kbit_ui_t *ui, kdown_state_t *st, kdown_hi
             (void)snprintf(stream + pos, sizeof(stream) - pos, "%s%s",
                            pos ? " \xC2\xB7 " : "", uext);
         }
-        if (stream[0]) {
-            (void)kbit_kv_row(ui, "kv_stream", "Stream", stream, t->text_sec, false);
-        }
+        if (stream[0]) (void)kbit_kv_row(ui, "kv_stream", "Stream", stream, t->text_sec, false);
     }
     if (cand->size_str[0]) {
         (void)kbit_kv_row(ui, "kv_size", "Est. size", cand->size_str, t->text_sec, false);
@@ -1500,12 +1261,11 @@ static void picker_render_single_card(kbit_ui_t *ui, kdown_state_t *st, kdown_hi
 
     if (cand->url[0]) {
         kbit_layout_t *pl = &ui->stack[ui->stack_depth - 1];
-        int rem_h = (pl->bounds.y + pl->bounds.h - pl->pad) - pl->cur_y;
-        if (rem_h >= 24 * sc) {
+        if ((pl->bounds.y + pl->bounds.h - pl->pad) - pl->cur_y >= 24 * sc) {
             kbit_spacer_flex(ui, 18 * sc);
             kbit_rect_t ur = kbit_alloc_rect(ui, 0, KBIT_FONT_H * sc);
             if (ur.w > 0 && ur.h > 0) {
-                place_selectable_label(ui, "cand_url_0", ur, pl->bounds, cand->url, t->text_dim);
+                draw_sel_label_in(ui, "cand_url_0", ur, pl->bounds, cand->url, t->text_dim);
             }
         }
     }
@@ -1513,40 +1273,37 @@ static void picker_render_single_card(kbit_ui_t *ui, kdown_state_t *st, kdown_hi
     kbit_panel_end(ui);
 }
 
-static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
+static void picker_render_inspector(kbit_ui_t *ui, const picker_opts_t *po,
                                     kdown_state_t *st, char *edit_buf,
                                     size_t edit_cap, kdown_hit_t *hit) {
     const kbit_theme_t *t = &ui->theme;
     int sc = ui->canvas.scale;
     bool has_ff = (!st->has_ffmpeg_checked) ? true : st->has_ffmpeg;
-    bool is_audio = (L->active_q == QUAL_AUDIO || L->pinfo.audio_only);
+    bool is_audio = (po->active_q == QUAL_AUDIO || po->pinfo.audio_only);
     size_t focus_idx = (st->cand_sel < st->cand_count) ? st->cand_sel : 0;
     const kdown_candidate_t *focus = (st->cand_count > 0) ? &st->cands[focus_idx] : NULL;
+    const int lbl_w = 64;
 
     kbit_panel_begin(ui, "picker_right", 0, 0, 12, 6, t->panel_bg, t->hairline);
 
-    /* 0. Inspector header + live effective preset badge */
     {
         char live_badge[48];
         if (is_audio) {
-            if (L->peff.audio_fmt != AUD_FMT_ORIG) {
+            if (po->peff.audio_fmt != AUD_FMT_ORIG) {
                 snprintf(live_badge, sizeof(live_badge), "Audio \xC2\xB7 %s",
-                         kdown_audio_fmt_label(L->peff.audio_fmt));
+                         kdown_audio_fmt_label(po->peff.audio_fmt));
             } else {
                 snprintf(live_badge, sizeof(live_badge), "Audio");
             }
+        } else if (po->peff.video_fmt != VID_FMT_AUTO) {
+            snprintf(live_badge, sizeof(live_badge), "%s \xC2\xB7 %s",
+                     kdown_quality_label(po->active_q),
+                     kdown_video_fmt_label(po->peff.video_fmt));
         } else {
-            if (L->peff.video_fmt != VID_FMT_AUTO) {
-                snprintf(live_badge, sizeof(live_badge), "%s \xC2\xB7 %s",
-                         kdown_quality_label(L->active_q),
-                         kdown_video_fmt_label(L->peff.video_fmt));
-            } else {
-                snprintf(live_badge, sizeof(live_badge), "%s",
-                         kdown_quality_label(L->active_q));
-            }
+            snprintf(live_badge, sizeof(live_badge), "%s", kdown_quality_label(po->active_q));
         }
         kbit_row_begin(ui, "insp_hdr", 20, 6);
-        picker_form_label(ui, "OPTIONS", 72, 20, t->text_dim);
+        draw_row_label(ui, "OPTIONS", 72, 20, t->text_dim);
         int bw = kbit_measure_badge_w(ui, live_badge);
         kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
         if (rl->cur_x + bw <= rl->bounds.x + rl->bounds.w) {
@@ -1557,15 +1314,14 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
         kbit_row_end(ui);
     }
 
-    /* 1. Filename / Title (always visible interactive kbit_text_input_ex) */
     {
         kbit_row_begin(ui, "insp_name_hdr", 24, 6);
-        const char *nlbl = (st->cand_count > 1) ? "Filename (focused)" : "Filename";
-        picker_form_label(ui, nlbl, 160, 24, t->text_sec);
+        draw_row_label(ui, (st->cand_count > 1) ? "Filename (focused)" : "Filename",
+                       160, 24, t->text_sec);
         if (st->edit_target == EDIT_PICKER_NAME) {
             const char *h = "Enter save  Esc cancel";
             kbit_spacer_flex(ui, kbit_font_text_width(h, sc));
-            picker_form_label(ui, h, 180, 24, t->amber);
+            draw_row_label(ui, h, 180, 24, t->amber);
         } else {
             kbit_spacer_flex(ui, kbit_measure_button_w(ui, "Rename (n)"));
             if (kbit_button(ui, "btn_picker_name", "Rename (n)", KBIT_BTN_GHOST)) {
@@ -1575,31 +1331,14 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
         kbit_row_end(ui);
 
         if (st->edit_target == EDIT_PICKER_NAME) {
-            bool submitted = false;
-            kbit_text_input_opts_t opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.locked_suffix = st->edit_suffix[0] ? st->edit_suffix : NULL;
-            opts.select_all_on_focus = true;
-            opts.auto_focus = true;
-            opts.out_submitted = &submitted;
-            const char *prev_f = kbit_ui_focused_id(ui);
-            bool was_f = (prev_f && strcmp(prev_f, "edit_picker_name") == 0);
-            (void)kbit_text_input_ex(ui, "edit_picker_name", edit_buf, edit_cap, 0, &opts);
-            if (submitted) record_hit(hit, HIT_EDIT_SUBMIT, 0);
-            else if (was_f && strcmp(kbit_ui_focused_id(ui), "edit_picker_name") != 0) {
-                record_hit(hit, HIT_EDIT_CANCEL, 0);
-            }
+            run_text_input(ui, "edit_picker_name", edit_buf, edit_cap, 0,
+                           NULL, st->edit_suffix, true, false, hit, HIT_EDIT_SUBMIT);
         } else {
             char stem[KDOWN_MAX_TITLE];
             char suf[KDOWN_MAX_EXT + 2];
-            picker_cand_stem_and_suffix(focus, L->active_q, &L->peff,
-                                        stem, sizeof(stem), suf, sizeof(suf));
-            kbit_text_input_opts_t opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.placeholder = "Output filename";
-            opts.locked_suffix = suf[0] ? suf : NULL;
-            opts.read_only = true;
-            (void)kbit_text_input_ex(ui, "edit_picker_name", stem, sizeof(stem), 0, &opts);
+            picker_cand_stem_and_suffix(focus, po, stem, sizeof(stem), suf, sizeof(suf));
+            run_text_input(ui, "edit_picker_name", stem, sizeof(stem), 0,
+                           NULL, suf, false, true, hit, HIT_EDIT_SUBMIT);
             const kbit_node_t *ni = kbit_ui_find_node(ui, "edit_picker_name");
             if (ni && ui->mouse_pressed && kbit_rect_contains(ni->rect, ui->mouse_x, ui->mouse_y)) {
                 record_hit(hit, HIT_PICKER_NAME_BTN, 0);
@@ -1607,12 +1346,9 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
         }
     }
 
-    const int lbl_w = 64;
-
-    /* Mode */
     {
         kbit_row_begin(ui, "insp_mode_row", 26, 4);
-        picker_form_label(ui, "Mode", lbl_w, 26, t->text_dim);
+        draw_row_label(ui, "Mode", lbl_w, 26, t->text_dim);
         static const char *const mode_labels[2] = { "Video", "Audio only" };
         int midx = is_audio ? 1 : 0;
         if (kbit_pills(ui, "mode_pills", mode_labels, 2, &midx)) {
@@ -1621,23 +1357,22 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
         kbit_row_end(ui);
     }
 
-    /* Quality */
     {
         kbit_row_begin(ui, "insp_qual_row", 26, 4);
-        picker_form_label(ui, is_audio ? "Stream" : "Quality", lbl_w, 26, t->text_dim);
+        draw_row_label(ui, is_audio ? "Stream" : "Quality", lbl_w, 26, t->text_dim);
         if (is_audio) {
             (void)kbit_badge(ui, "audio_stream_badge", "Best available audio",
                              t->text_sec, t->pill_bg, t->pill_bdr, false);
         } else {
             for (int i = 0; i < QUAL_COUNT; i++) {
                 if (i == QUAL_AUDIO) continue;
-                if (!ytdlp_quality_available((kdown_quality_t)i, L->pinfo.max_height, L->pinfo.audio_only)) {
+                if (!ytdlp_quality_available((kdown_quality_t)i, po->pinfo.max_height, po->pinfo.audio_only)) {
                     continue;
                 }
                 char pid[24];
                 snprintf(pid, sizeof(pid), "qual_pill_%d", i);
-                if (picker_inline_pill(ui, pid, kdown_quality_label((kdown_quality_t)i),
-                                       L->active_q == (kdown_quality_t)i, false, NULL)) {
+                if (tip_button(ui, pid, kdown_quality_label((kdown_quality_t)i),
+                               po->active_q == (kdown_quality_t)i, false, NULL)) {
                     record_hit(hit, HIT_QUALITY_PILL, i);
                 }
             }
@@ -1645,18 +1380,17 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
         kbit_row_end(ui);
     }
 
-    /* 4. Format / Container */
     {
         kbit_row_begin(ui, "insp_fmt_row", 26, 4);
-        picker_form_label(ui, "Format", lbl_w, 26, t->text_dim);
+        draw_row_label(ui, "Format", lbl_w, 26, t->text_dim);
         if (is_audio) {
             for (int i = 0; i < AUD_FMT_COUNT; i++) {
                 bool dis = (i != AUD_FMT_ORIG && !has_ff);
                 char aid[24];
                 snprintf(aid, sizeof(aid), "afmt_pill_%d", i);
-                if (picker_inline_pill(ui, aid, kdown_audio_fmt_label((kdown_audio_fmt_t)i),
-                                       L->peff.audio_fmt == (kdown_audio_fmt_t)i, dis,
-                                       dis ? "Install ffmpeg to transcode audio" : NULL)) {
+                if (tip_button(ui, aid, kdown_audio_fmt_label((kdown_audio_fmt_t)i),
+                               po->peff.audio_fmt == (kdown_audio_fmt_t)i, dis,
+                               dis ? "Install ffmpeg to transcode audio" : NULL)) {
                     record_hit(hit, HIT_AUDIO_FMT_PILL, i);
                 }
             }
@@ -1665,9 +1399,9 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
                 bool dis = (i != VID_FMT_AUTO && !has_ff);
                 char vid[24];
                 snprintf(vid, sizeof(vid), "vfmt_pill_%d", i);
-                if (picker_inline_pill(ui, vid, kdown_video_fmt_label((kdown_video_fmt_t)i),
-                                       L->peff.video_fmt == (kdown_video_fmt_t)i, dis,
-                                       dis ? "Install ffmpeg to change container" : NULL)) {
+                if (tip_button(ui, vid, kdown_video_fmt_label((kdown_video_fmt_t)i),
+                               po->peff.video_fmt == (kdown_video_fmt_t)i, dis,
+                               dis ? "Install ffmpeg to change container" : NULL)) {
                     record_hit(hit, HIT_VIDEO_FMT_PILL, i);
                 }
             }
@@ -1679,152 +1413,133 @@ static void picker_render_inspector(kbit_ui_t *ui, const ui_layout_t *L,
         kbit_row_end(ui);
     }
 
-    /* Subtitles */
     {
         kbit_row_begin(ui, "insp_sub_row", 26, 4);
-        picker_form_label(ui, "Subs", lbl_w, 26, t->text_dim);
+        draw_row_label(ui, "Subs", lbl_w, 26, t->text_dim);
         if (is_audio) {
-            picker_form_label(ui, "Not used in audio mode", 240, 26, t->text_dim);
-        } else if (L->pinfo.can_subs) {
+            draw_row_label(ui, "Not used in audio mode", 240, 26, t->text_dim);
+        } else if (po->pinfo.can_subs) {
             for (int i = 0; i < SUB_COUNT; i++) {
-                bool dis = (i == SUB_EMBED && !L->pinfo.can_embed_subs);
+                bool dis = (i == SUB_EMBED && !po->pinfo.can_embed_subs);
                 char sid[24];
                 snprintf(sid, sizeof(sid), "sub_pill_%d", i);
-                if (picker_inline_pill(ui, sid, kdown_sub_mode_label((kdown_sub_mode_t)i),
-                                       L->peff.sub_mode == (kdown_sub_mode_t)i, dis,
-                                       dis ? "Embedding subtitles requires ffmpeg" : NULL)) {
+                if (tip_button(ui, sid, kdown_sub_mode_label((kdown_sub_mode_t)i),
+                               po->peff.sub_mode == (kdown_sub_mode_t)i, dis,
+                               dis ? "Embedding subtitles requires ffmpeg" : NULL)) {
                     record_hit(hit, HIT_SUB_MODE_PILL, i);
                 }
             }
-            if (L->pinfo.sub_lang_count > 0) {
+            if (po->pinfo.sub_lang_count > 0) {
                 bool is_all = (st->dl_opts.sub_lang[0] &&
                                strcasecmp(st->dl_opts.sub_lang, "all") == 0);
                 const char *base_lang = is_all ? "All" :
-                    (L->peff.sub_lang_label[0] ? L->peff.sub_lang_label : L->pinfo.sub_langs[0]);
+                    (po->peff.sub_lang_label[0] ? po->peff.sub_lang_label : po->pinfo.sub_langs[0]);
                 char lang_lbl[KDOWN_MAX_SUB_LANG_LEN + 12];
-                if (L->pinfo.sub_lang_count > 1) {
+                if (po->pinfo.sub_lang_count > 1) {
                     snprintf(lang_lbl, sizeof(lang_lbl), "%s%s v",
-                             base_lang, (!is_all && L->peff.sub_lang_is_auto) ? "*" : "");
-                } else if (!is_all && L->peff.sub_lang_is_auto) {
+                             base_lang, (!is_all && po->peff.sub_lang_is_auto) ? "*" : "");
+                } else if (!is_all && po->peff.sub_lang_is_auto) {
                     snprintf(lang_lbl, sizeof(lang_lbl), "%s auto", base_lang);
                 } else {
                     snprintf(lang_lbl, sizeof(lang_lbl), "%s", base_lang);
                 }
-                bool clickable = (L->pinfo.sub_lang_count > 1);
-                if (picker_inline_pill(ui, "btn_sub_lang", lang_lbl, false, !clickable,
-                                       clickable ? "Cycle subtitle language (g)" : NULL)) {
+                bool clickable = (po->pinfo.sub_lang_count > 1);
+                if (tip_button(ui, "btn_sub_lang", lang_lbl, false, !clickable,
+                               clickable ? "Cycle subtitle language (g)" : NULL)) {
                     record_hit(hit, HIT_SUB_LANG_BTN, 0);
                 }
             }
-            if (L->pinfo.selected_count > 1 &&
-                L->pinfo.subs_cand_count > 0 &&
-                L->pinfo.subs_cand_count < L->pinfo.selected_count) {
+            if (po->pinfo.selected_count > 1 &&
+                po->pinfo.subs_cand_count > 0 &&
+                po->pinfo.subs_cand_count < po->pinfo.selected_count) {
                 char sfrac[48];
                 snprintf(sfrac, sizeof(sfrac), "%zu/%zu",
-                         L->pinfo.subs_cand_count, L->pinfo.selected_count);
+                         po->pinfo.subs_cand_count, po->pinfo.selected_count);
                 (void)kbit_badge(ui, "badge_sub_part", sfrac,
                                  t->text_dim, t->pill_bg, t->pill_bdr, false);
             }
         } else {
-            const char *reason = L->pinfo.sub_disabled_reason
-                                 ? L->pinfo.sub_disabled_reason : "None available";
-            picker_form_label(ui, reason, 240, 26, t->text_dim);
+            draw_row_label(ui, po->pinfo.sub_disabled_reason
+                           ? po->pinfo.sub_disabled_reason : "None available",
+                           240, 26, t->text_dim);
         }
         kbit_row_end(ui);
     }
 
-    /* Extras */
     {
         kbit_row_begin(ui, "insp_extras_row", 26, 10);
-        picker_form_label(ui, "Extras", lbl_w, 26, t->text_dim);
-        if (L->pinfo.can_meta) {
-            bool mv = L->peff.embed_metadata;
+        draw_row_label(ui, "Extras", lbl_w, 26, t->text_dim);
+        if (po->pinfo.can_meta) {
+            bool mv = po->peff.embed_metadata;
             bool pm = mv;
             if (kbit_toggle(ui, "btn_meta_toggle", "Metadata", &mv) && mv != pm) {
                 record_hit(hit, HIT_META_TOGGLE, 0);
             }
         } else {
-            const char *mr = L->pinfo.meta_disabled_reason ? L->pinfo.meta_disabled_reason : "unavailable";
-            (void)picker_inline_pill(ui, "btn_meta_toggle", "Metadata", false, true, mr);
+            const char *mr = po->pinfo.meta_disabled_reason ? po->pinfo.meta_disabled_reason : "unavailable";
+            (void)tip_button(ui, "btn_meta_toggle", "Metadata", false, true, mr);
         }
-        if (L->pinfo.can_thumb) {
-            bool tv = L->peff.embed_thumbnail;
+        if (po->pinfo.can_thumb) {
+            bool tv = po->peff.embed_thumbnail;
             bool pt = tv;
             if (kbit_toggle(ui, "btn_thumb_toggle", "Thumbnail", &tv) && tv != pt) {
                 record_hit(hit, HIT_THUMB_TOGGLE, 0);
             }
         } else {
             char tlbl[48];
-            const char *tr = L->pinfo.thumb_disabled_reason ? L->pinfo.thumb_disabled_reason : "unavailable";
+            const char *tr = po->pinfo.thumb_disabled_reason ? po->pinfo.thumb_disabled_reason : "unavailable";
             snprintf(tlbl, sizeof(tlbl), "Thumb (%s)", tr);
-            (void)picker_inline_pill(ui, "btn_thumb_toggle", tlbl, false, true, tr);
+            (void)tip_button(ui, "btn_thumb_toggle", tlbl, false, true, tr);
         }
         kbit_row_end(ui);
     }
 
     kbit_divider(ui);
 
-    /* 7. Save to + inline folder editor */
-    {
-        if (st->edit_target == EDIT_PICKER_DIR) {
-            kbit_row_begin(ui, "insp_dir_row", 26, 6);
-            picker_form_label(ui, "Folder", lbl_w, 26, t->amber);
-            bool submitted = false;
-            kbit_text_input_opts_t opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.placeholder = "~/Videos";
-            opts.auto_focus = true;
-            opts.out_submitted = &submitted;
-            const char *prev_f = kbit_ui_focused_id(ui);
-            bool was_f = (prev_f && strcmp(prev_f, "edit_picker_dir") == 0);
-            (void)kbit_text_input_ex(ui, "edit_picker_dir", edit_buf, edit_cap, 0, &opts);
-            if (submitted) record_hit(hit, HIT_EDIT_SUBMIT, 0);
-            else if (was_f && strcmp(kbit_ui_focused_id(ui), "edit_picker_dir") != 0) {
-                record_hit(hit, HIT_EDIT_CANCEL, 0);
-            }
-            kbit_row_end(ui);
-        } else {
-            char short_dir[KDOWN_MAX_PATH];
-            shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
-            kbit_row_begin(ui, "insp_dir_row", 26, 6);
-            picker_form_label(ui, "Save to", lbl_w, 26, t->text_dim);
-            int btn_w = kbit_measure_button_w(ui, "Folder (d)");
-            kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
-            int path_w = (rl->bounds.x + rl->bounds.w) - rl->cur_x - btn_w - 8 * sc;
-            if (path_w > 0) {
-                kbit_rect_t pr = kbit_alloc_rect(ui, path_w, 26 * sc);
-                place_selectable_label(ui, "picker_dir_lbl", pr, rl->bounds,
-                                       short_dir[0] ? short_dir : "~", t->text_pri);
-            }
-            kbit_spacer_flex(ui, btn_w);
-            if (kbit_button(ui, "btn_picker_dir", "Folder (d)", KBIT_BTN_NORMAL)) {
-                record_hit(hit, HIT_PICKER_DIR_BTN, 0);
-            }
-            kbit_row_end(ui);
+    if (st->edit_target == EDIT_PICKER_DIR) {
+        kbit_row_begin(ui, "insp_dir_row", 26, 6);
+        draw_row_label(ui, "Folder", lbl_w, 26, t->amber);
+        run_text_input(ui, "edit_picker_dir", edit_buf, edit_cap, 0,
+                       NULL, NULL, false, false, hit, HIT_EDIT_SUBMIT);
+        kbit_row_end(ui);
+    } else {
+        char short_dir[KDOWN_MAX_PATH];
+        shorten_home_path(picker_resolved_dir(st), short_dir, sizeof(short_dir));
+        kbit_row_begin(ui, "insp_dir_row", 26, 6);
+        draw_row_label(ui, "Save to", lbl_w, 26, t->text_dim);
+        int btn_w = kbit_measure_button_w(ui, "Folder (d)");
+        kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
+        int path_w = (rl->bounds.x + rl->bounds.w) - rl->cur_x - btn_w - 8 * sc;
+        if (path_w > 0) {
+            kbit_rect_t pr = kbit_alloc_rect(ui, path_w, 26 * sc);
+            draw_sel_label_in(ui, "picker_dir_lbl", pr, rl->bounds,
+                              short_dir[0] ? short_dir : "~", t->text_pri);
         }
+        kbit_spacer_flex(ui, btn_w);
+        if (kbit_button(ui, "btn_picker_dir", "Folder (d)", KBIT_BTN_NORMAL)) {
+            record_hit(hit, HIT_PICKER_DIR_BTN, 0);
+        }
+        kbit_row_end(ui);
     }
 
-    /* 8. Live output path preview */
     {
         char preview[KDOWN_MAX_PATH + KDOWN_MAX_TITLE + KDOWN_MAX_EXT + 16];
-        picker_format_preview_path(st, L, preview, sizeof(preview));
+        picker_format_preview_path(st, po, preview, sizeof(preview));
         kbit_layout_t *pl = &ui->stack[ui->stack_depth - 1];
-        int rem_h = (pl->bounds.y + pl->bounds.h - pl->pad) - pl->cur_y;
-        if (rem_h >= KBIT_FONT_H * sc) {
+        if ((pl->bounds.y + pl->bounds.h - pl->pad) - pl->cur_y >= KBIT_FONT_H * sc) {
             kbit_rect_t pr = kbit_alloc_rect(ui, 0, KBIT_FONT_H * sc);
-            place_selectable_label(ui, "picker_preview_lbl", pr, pl->bounds, preview, t->text_dim);
+            draw_sel_label_in(ui, "picker_preview_lbl", pr, pl->bounds, preview, t->text_dim);
         }
     }
 
     kbit_panel_end(ui);
 }
 
-static void render_picker_media(kbit_ui_t *ui, const ui_layout_t *L,
+static void render_picker_media(kbit_ui_t *ui, const picker_opts_t *po,
                                 kdown_state_t *st, char *edit_buf, size_t edit_cap,
                                 int *cand_scroll_px, kdown_hit_t *hit) {
-    kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
-    int sc = c->scale;
+    int sc = ui->canvas.scale;
 
     size_t vis_map[KDOWN_MAX_CANDIDATES];
     size_t vis_cnt = 0;
@@ -1836,91 +1551,81 @@ static void render_picker_media(kbit_ui_t *ui, const ui_layout_t *L,
     }
     size_t sel_cnt = kdown_state_selected_cand_count(st);
 
-    /* 1. Summary Header Bar */
-    kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_hdr_y, c->w, L->pick_hdr_h }, t->sub_bg);
-    kbit_draw_hline(c, 0, L->pick_hdr_y + L->pick_hdr_h - sc, c->w, t->hairline, sc);
-    {
-        kbit_rect_t hbox = { L->pad_x, L->pick_hdr_y, c->w - 2 * L->pad_x, L->pick_hdr_h };
-        kbit_rect_t hprev;
-        push_fixed_layout(ui, hbox, &hprev);
-        kbit_row_begin(ui, "picker_hdr_row", PICKER_HDR_H, 8);
-
-        const char *htitle = (st->cand_count > 1) ? "Videos" :
-                             (L->pinfo.audio_only ? "Audio" : "Video");
-        kbit_label(ui, "picker_hdr_title", htitle, t->text_pri);
-
-        char cnt_lbl[48];
-        if (st->cand_count > 1) {
-            if (st->cand_filter[0]) {
-                snprintf(cnt_lbl, sizeof(cnt_lbl), "%zu shown \xC2\xB7 %zu/%zu sel",
-                         vis_cnt, sel_cnt, st->cand_count);
-            } else {
-                snprintf(cnt_lbl, sizeof(cnt_lbl), "%zu/%zu selected", sel_cnt, st->cand_count);
-            }
-        } else {
-            snprintf(cnt_lbl, sizeof(cnt_lbl), "%s",
-                     L->pinfo.audio_only ? "1 audio" : "1 video");
-        }
-        uint32_t bfg = sel_cnt > 0 ? t->green : t->amber;
-        uint32_t bbg = sel_cnt > 0 ? t->green_bg : t->amber_bg;
-        uint32_t bbdr = sel_cnt > 0 ? t->green_bdr : t->amber_bdr;
-        (void)kbit_badge(ui, "picker_count_badge", cnt_lbl, bfg, bbg, bbdr, false);
-
-        if (st->cand_count > 1 && c->w >= 620 * sc) {
-            int all_w = kbit_measure_button_w(ui, "All");
-            int none_w = kbit_measure_button_w(ui, "None");
-            int tail_w = all_w + none_w + 16 * sc;
-            int filter_w_log = (c->w / sc >= 760) ? 156 : 112;
-            int filter_px = filter_w_log * sc + 8 * sc;
-            kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
-            int rem = (rl->bounds.x + rl->bounds.w) - rl->cur_x - tail_w;
-            if (rem > filter_px) {
-                kbit_spacer_flex(ui, filter_px + tail_w);
-                kbit_text_input_opts_t fopts;
-                memset(&fopts, 0, sizeof(fopts));
-                fopts.placeholder = "Filter (/)";
-                fopts.auto_focus = (st->edit_target == EDIT_PICKER_FILTER);
-                const char *prev_f = kbit_ui_focused_id(ui);
-                bool was_f = (prev_f && strcmp(prev_f, "cand_filter") == 0);
-                if (kbit_text_input_ex(ui, "cand_filter", st->cand_filter,
-                                       sizeof(st->cand_filter), filter_w_log, &fopts)) {
-                    ui->wants_redraw = true;
-                }
-                const kbit_node_t *fn = kbit_ui_find_node(ui, "cand_filter");
-                if (fn && ui->mouse_pressed && kbit_rect_contains(fn->rect, ui->mouse_x, ui->mouse_y)) {
-                    record_hit(hit, HIT_EDIT_ACTIVE, 1);
-                } else if (was_f && strcmp(kbit_ui_focused_id(ui), "cand_filter") != 0 &&
-                           st->edit_target == EDIT_PICKER_FILTER) {
-                    record_hit(hit, HIT_EDIT_CANCEL, 1);
-                }
-            } else {
-                kbit_spacer_flex(ui, tail_w);
-            }
-
-            if (kbit_button(ui, "btn_select_all", "All",
-                            sel_cnt < st->cand_count ? KBIT_BTN_NORMAL : KBIT_BTN_DISABLED)) {
-                record_hit(hit, HIT_SELECT_ALL_BTN, 0);
-            }
-            if (kbit_button(ui, "btn_select_none", "None",
-                            sel_cnt > 0 ? KBIT_BTN_NORMAL : KBIT_BTN_DISABLED)) {
-                record_hit(hit, HIT_SELECT_NONE_BTN, 0);
-            }
-        }
-
-        kbit_row_end(ui);
-        pop_fixed_layout(ui, hprev);
+    kbit_body_begin(ui, "body", BOT_BAR_H, 0, 0);
+    kbit_layout_t *bl = &ui->stack[ui->stack_depth - 1];
+    if (bl->bounds.h < (PICKER_HDR_H + PICKER_ACT_H) * sc) {
+        kbit_body_end(ui);
+        return;
     }
 
-    /* 2. Responsive Body: 2-pane draggable split (wide) or stacked (narrow) */
-    int body_y = L->cand_list_y;
-    int body_h = L->cand_list_h;
-    if (body_h >= 180 * sc && c->w >= 340 * sc) {
-        kbit_rect_t body_box = { 0, body_y, c->w, body_h };
-        kbit_rect_t bprev;
-        push_fixed_layout(ui, body_box, &bprev);
+    kbit_row_begin(ui, "picker_hdr_row", PICKER_HDR_H, 8);
+    draw_bar_strip(ui, true, false);
+    kbit_layout_t *hl = &ui->stack[ui->stack_depth - 1];
+    hl->cur_x += PAD_X * sc;
+    kbit_label(ui, "picker_hdr_title",
+               (st->cand_count > 1) ? "Videos" : (po->pinfo.audio_only ? "Audio" : "Video"),
+               t->text_pri);
 
-        bool two_pane = (c->w >= 680 * sc && body_h >= 240 * sc);
-        if (two_pane) {
+    char cnt_lbl[48];
+    if (st->cand_count > 1) {
+        if (st->cand_filter[0]) {
+            snprintf(cnt_lbl, sizeof(cnt_lbl), "%zu shown \xC2\xB7 %zu/%zu sel",
+                     vis_cnt, sel_cnt, st->cand_count);
+        } else {
+            snprintf(cnt_lbl, sizeof(cnt_lbl), "%zu/%zu selected", sel_cnt, st->cand_count);
+        }
+    } else {
+        snprintf(cnt_lbl, sizeof(cnt_lbl), "%s", po->pinfo.audio_only ? "1 audio" : "1 video");
+    }
+    (void)kbit_badge(ui, "picker_count_badge", cnt_lbl,
+                     sel_cnt > 0 ? t->green : t->amber,
+                     sel_cnt > 0 ? t->green_bg : t->amber_bg,
+                     sel_cnt > 0 ? t->green_bdr : t->amber_bdr, false);
+
+    if (st->cand_count > 1 && hl->bounds.w >= 620 * sc) {
+        int all_w = kbit_measure_button_w(ui, "All");
+        int none_w = kbit_measure_button_w(ui, "None");
+        int tail_w = all_w + none_w + 16 * sc + PAD_X * sc;
+        int filter_w_log = (hl->bounds.w / sc >= 760) ? 156 : 112;
+        int filter_px = filter_w_log * sc + 8 * sc;
+        int rem = (hl->bounds.x + hl->bounds.w) - hl->cur_x - tail_w;
+        if (rem > filter_px) {
+            kbit_spacer_flex(ui, filter_px + tail_w);
+            kbit_text_input_opts_t fopts;
+            memset(&fopts, 0, sizeof(fopts));
+            fopts.placeholder = "Filter (/)";
+            fopts.auto_focus = (st->edit_target == EDIT_PICKER_FILTER);
+            const char *prev_f = kbit_ui_focused_id(ui);
+            bool was_f = (prev_f && strcmp(prev_f, "cand_filter") == 0);
+            if (kbit_text_input_ex(ui, "cand_filter", st->cand_filter,
+                                   sizeof(st->cand_filter), filter_w_log, &fopts)) {
+                ui->wants_redraw = true;
+            }
+            const kbit_node_t *fn = kbit_ui_find_node(ui, "cand_filter");
+            if (fn && ui->mouse_pressed && kbit_rect_contains(fn->rect, ui->mouse_x, ui->mouse_y)) {
+                record_hit(hit, HIT_EDIT_ACTIVE, 1);
+            } else if (was_f && strcmp(kbit_ui_focused_id(ui), "cand_filter") != 0 &&
+                       st->edit_target == EDIT_PICKER_FILTER) {
+                record_hit(hit, HIT_EDIT_CANCEL, 1);
+            }
+        } else {
+            kbit_spacer_flex(ui, tail_w);
+        }
+        if (kbit_button(ui, "btn_select_all", "All",
+                        sel_cnt < st->cand_count ? KBIT_BTN_NORMAL : KBIT_BTN_DISABLED)) {
+            record_hit(hit, HIT_SELECT_ALL_BTN, 0);
+        }
+        if (kbit_button(ui, "btn_select_none", "None",
+                        sel_cnt > 0 ? KBIT_BTN_NORMAL : KBIT_BTN_DISABLED)) {
+            record_hit(hit, HIT_SELECT_NONE_BTN, 0);
+        }
+    }
+    kbit_row_end(ui);
+
+    int mid_h = bl->bounds.h - (PICKER_HDR_H + PICKER_ACT_H) * sc;
+    kbit_panel_begin(ui, "picker_body", 0, mid_h, 0, 0, t->bg, t->bg);
+    if (mid_h >= 180 * sc && bl->bounds.w >= 340 * sc) {
+        if (bl->bounds.w >= 680 * sc && mid_h >= 240 * sc) {
             if (st->picker_split_ratio < 0.32f || st->picker_split_ratio > 0.62f) {
                 st->picker_split_ratio = (st->cand_count == 1) ? 0.38f : 0.41f;
             }
@@ -1934,113 +1639,38 @@ static void render_picker_media(kbit_ui_t *ui, const ui_layout_t *L,
                 kbit_panel_end(ui);
             }
             kbit_split_next(ui);
-            picker_render_inspector(ui, L, st, edit_buf, edit_cap, hit);
+            picker_render_inspector(ui, po, st, edit_buf, edit_cap, hit);
             kbit_split_end(ui);
         } else {
-            int list_h = body_h / 3;
+            int list_h = mid_h / 3;
             if (list_h < 64 * sc) list_h = 64 * sc;
             kbit_panel_begin(ui, "picker_left", 0, list_h, 0, 0, t->bg, t->hairline);
             picker_render_cand_list(ui, st, vis_map, vis_cnt, cand_scroll_px, hit);
             kbit_panel_end(ui);
-            picker_render_inspector(ui, L, st, edit_buf, edit_cap, hit);
+            picker_render_inspector(ui, po, st, edit_buf, edit_cap, hit);
         }
-
-        pop_fixed_layout(ui, bprev);
     }
+    kbit_panel_end(ui);
 
-    /* 3. Footer Bar: summary + total size + [Cancel] + [Download N] */
-    {
-        kbit_draw_rect(c, (kbit_rect_t){ 0, L->pick_act_y, c->w, L->pick_act_h }, t->sub_bg);
-        kbit_draw_hline(c, 0, L->pick_act_y, c->w, t->hairline, sc);
+    char dl_lbl[32];
+    if (sel_cnt > 1) snprintf(dl_lbl, sizeof(dl_lbl), "Download (%zu)", sel_cnt);
+    else snprintf(dl_lbl, sizeof(dl_lbl), "Download");
 
-        kbit_rect_t fbox = { L->pad_x, L->pick_act_y, c->w - 2 * L->pad_x, L->pick_act_h };
-        kbit_rect_t fprev;
-        push_fixed_layout(ui, fbox, &fprev);
-        kbit_row_begin(ui, "picker_act_row", PICKER_ACT_H, 8);
-
-        char dl_lbl[32];
-        if (sel_cnt > 1) snprintf(dl_lbl, sizeof(dl_lbl), "Download (%zu)", sel_cnt);
-        else snprintf(dl_lbl, sizeof(dl_lbl), "Download");
-
-        int can_w = kbit_measure_button_w(ui, "Cancel");
-        int dl_w = kbit_measure_button_w(ui, dl_lbl);
-        int btns_w = can_w + dl_w + 16 * sc;
-
-        char summary[160];
-        kdown_dl_opts_summary_eff(L->active_q, &L->peff, summary, sizeof(summary));
-        bool is_audio_footer = (L->active_q == QUAL_AUDIO || L->pinfo.audio_only);
-        uint64_t total_b = is_audio_footer ? 0 : picker_selected_size_bytes(st);
-        char size_buf[32];
-        format_bytes_human(total_b, size_buf, sizeof(size_buf));
-        char info[240];
-        if (size_buf[0]) {
-            snprintf(info, sizeof(info), "%zu sel \xC2\xB7 %s \xC2\xB7 ~%s",
-                     sel_cnt, summary, size_buf);
-        } else {
-            snprintf(info, sizeof(info), "%zu sel \xC2\xB7 %s", sel_cnt, summary);
-        }
-
-        kbit_layout_t *rl = &ui->stack[ui->stack_depth - 1];
-        int info_w = (rl->bounds.x + rl->bounds.w) - rl->cur_x - btns_w;
-        if (info_w > 0) {
-            kbit_rect_t ir = kbit_alloc_rect(ui, info_w, PICKER_ACT_H * sc);
-            kbit_draw_text_clipped(c, ir.x, ir.y + (ir.h - KBIT_FONT_H * sc) / 2,
-                                   ir.w, info, t->text_sec);
-        }
-        kbit_spacer_flex(ui, btns_w);
-        if (kbit_button(ui, "btn_cancel", "Cancel", KBIT_BTN_NORMAL)) {
-            record_hit(hit, HIT_CANCEL_BTN, 0);
-        }
-        if (kbit_button(ui, "btn_download", dl_lbl,
-                        sel_cnt > 0 ? KBIT_BTN_PRIMARY : KBIT_BTN_DISABLED)) {
-            record_hit(hit, HIT_DOWNLOAD_BTN, 0);
-        }
-        kbit_row_end(ui);
-        pop_fixed_layout(ui, fprev);
+    char summary[160];
+    kdown_dl_opts_summary_eff(po->active_q, &po->peff, summary, sizeof(summary));
+    bool is_audio_footer = (po->active_q == QUAL_AUDIO || po->pinfo.audio_only);
+    uint64_t total_b = is_audio_footer ? 0 : picker_selected_size_bytes(st);
+    char size_buf[32];
+    format_bytes_human(total_b, size_buf, sizeof(size_buf));
+    char info[240];
+    if (size_buf[0]) {
+        snprintf(info, sizeof(info), "%zu sel \xC2\xB7 %s \xC2\xB7 ~%s",
+                 sel_cnt, summary, size_buf);
+    } else {
+        snprintf(info, sizeof(info), "%zu sel \xC2\xB7 %s", sel_cnt, summary);
     }
-}
-
-static void render_picker(kbit_ui_t *ui, const ui_layout_t *L,
-                          kdown_state_t *st, char *edit_buf, size_t edit_cap,
-                          int *cand_scroll_px, kdown_hit_t *hit) {
-    if (st->picker_kind == DL_KIND_FILE) {
-        render_picker_file(ui, L, st, edit_buf, edit_cap, hit);
-        return;
-    }
-    render_picker_media(ui, L, st, edit_buf, edit_cap, cand_scroll_px, hit);
-}
-
-/* ---- Interactive scrollbar helper for grouped settings view ---- */
-
-static int settings_total_content_h(const ui_layout_t *L, size_t total_rows) {
-    int h = 0;
-    int prev_sec = -1;
-    for (size_t i = 0; i < total_rows; i++) {
-        int sec = settings_section_for_row(i);
-        if (sec != prev_sec) {
-            h += L->set_hdr_h;
-            prev_sec = sec;
-        }
-        h += L->set_row_h;
-    }
-    return h;
-}
-
-static int settings_row_top_px(const ui_layout_t *L, size_t target_row, size_t total_rows) {
-    int y = 0;
-    int prev_sec = -1;
-    for (size_t i = 0; i < total_rows; i++) {
-        int sec = settings_section_for_row(i);
-        if (sec != prev_sec) {
-            if (i == target_row) return y; /* keep section header visible */
-            y += L->set_hdr_h;
-            prev_sec = sec;
-        } else if (i == target_row) {
-            return y;
-        }
-        y += L->set_row_h;
-    }
-    return y;
+    render_picker_footer(ui, info, dl_lbl, sel_cnt > 0, hit);
+    kbit_body_end(ui);
 }
 
 static bool settings_row_is_editing(const kdown_state_t *st, size_t row, size_t ext_cnt) {
@@ -2057,141 +1687,101 @@ static bool settings_row_is_editing(const kdown_state_t *st, size_t row, size_t 
     return false;
 }
 
-static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
-                            kdown_state_t *st, char *edit_buf, size_t edit_cap,
-                            int *set_scroll_px, kdown_hit_t *hit) {
+static void render_settings(kbit_ui_t *ui, kdown_state_t *st, char *edit_buf,
+                            size_t edit_cap, int *set_scroll_px, kdown_hit_t *hit) {
     kbit_canvas_t *c = &ui->canvas;
     const kbit_theme_t *t = &ui->theme;
     int sc = c->scale;
 
-    kbit_draw_rect(c, (kbit_rect_t){ 0, L->set_top_y, c->w, L->set_top_h }, t->sub_bg);
-    kbit_draw_hline(c, 0, L->set_top_y + L->set_top_h - sc, c->w, t->hairline, sc);
-
-    int sty = L->set_top_y + (L->set_top_h - KBIT_FONT_H * sc) / 2;
-    const char *right_note = (st->edit_target != EDIT_NONE &&
-                              st->edit_target != EDIT_PICKER_NAME &&
-                              st->edit_target != EDIT_PICKER_DIR)
-                             ? "Enter save  Esc cancel" : "Esc back";
-    int rnote_w = kbit_font_text_width(right_note, sc);
-    int left_max = c->w - 2 * L->pad_x - rnote_w - 12 * sc;
-    if (left_max > 0) {
-        kbit_draw_text_clipped(c, L->pad_x, sty, left_max, "Settings & Folder Rules", t->text_pri);
-        kbit_draw_text(c, c->w - L->pad_x - rnote_w, sty, right_note,
-                       (st->edit_target != EDIT_NONE) ? t->amber : t->text_dim);
-    } else {
-        kbit_draw_text_clipped(c, L->pad_x, sty, c->w - 2 * L->pad_x,
-                               "Settings & Folder Rules", t->text_pri);
+    kbit_body_begin(ui, "body", BOT_BAR_H, 0, 0);
+    kbit_layout_t *bl = &ui->stack[ui->stack_depth - 1];
+    if (bl->bounds.h < SETTINGS_TOP_H * sc) {
+        kbit_body_end(ui);
+        return;
     }
+
+    kbit_row_begin(ui, "set_hdr_row", SETTINGS_TOP_H, 8);
+    draw_bar_strip(ui, true, false);
+    kbit_layout_t *hl = &ui->stack[ui->stack_depth - 1];
+    hl->cur_x += PAD_X * sc;
+    const char *rnote = (st->edit_target != EDIT_NONE &&
+                         st->edit_target != EDIT_PICKER_NAME &&
+                         st->edit_target != EDIT_PICKER_DIR)
+                        ? "Enter save  Esc cancel" : "Esc back";
+    int rnote_w = kbit_font_text_width(rnote, sc) + PAD_X * sc;
+    int lmax = (hl->bounds.x + hl->bounds.w) - hl->cur_x - rnote_w - hl->gap;
+    if (lmax > 0) {
+        kbit_rect_t tr = kbit_alloc_rect(ui, lmax, SETTINGS_TOP_H * sc);
+        kbit_draw_text_clipped(c, tr.x, tr.y + (tr.h - KBIT_FONT_H * sc) / 2,
+                               tr.w, "Settings & Folder Rules", t->text_pri);
+        kbit_spacer_flex(ui, rnote_w);
+        kbit_rect_t nr = kbit_alloc_rect(ui, kbit_font_text_width(rnote, sc), SETTINGS_TOP_H * sc);
+        kbit_draw_text(c, nr.x, nr.y + (nr.h - KBIT_FONT_H * sc) / 2, rnote,
+                       (st->edit_target != EDIT_NONE) ? t->amber : t->text_dim);
+    }
+    kbit_row_end(ui);
 
     size_t ext_cnt = safe_ext_rule_count(st);
-    size_t total = (size_t)SET_ROW_EXT_BASE + ext_cnt + 1;
-    int total_h = settings_total_content_h(L, total);
-    int view_h = L->set_list_h;
-    int max_scroll = total_h > view_h ? (total_h - view_h) : 0;
-
-    /* Respect direct st->settings_scroll mutations (e.g. from unit tests) */
+    int total_vrows = (int)SET_ROW_EXT_BASE + (int)ext_cnt + 1 + 3;
+    int rh = SET_ROW_H * sc;
     if (*set_scroll_px == 0 && st->settings_scroll > 0) {
-        *set_scroll_px = settings_row_top_px(L, st->settings_scroll, total);
-    }
-    int scroll_px = clamp_int(*set_scroll_px, 0, max_scroll);
-
-    kbit_rect_t list_rect = { 0, L->set_list_y, c->w, view_h };
-    bool has_sb = (total_h > view_h && view_h > 0);
-    int sb_reserve = has_sb ? 8 * sc : 0;
-    int content_r = c->w - L->pad_x - sb_reserve;
-
-    /* Interactive scrollbar thumb drag, track jump & fractional wheel scroll */
-    const char *sb_id = "settings_list#sb";
-    kbit_rect_t sb_draw = { c->w - 3 * sc - sc, L->set_list_y + 2 * sc,
-                            3 * sc, view_h > 4 * sc ? view_h - 4 * sc : 0 };
-    kbit_rect_t sb_hit = { c->w - 8 * sc, L->set_list_y, 8 * sc, view_h };
-    bool sb_drag = (ui->scroll_drag_id[0] != '\0' && strcmp(ui->scroll_drag_id, sb_id) == 0);
-    bool sb_hov = false;
-    if (has_sb) {
-        int min_thm = 16 * sc;
-        if (min_thm > sb_draw.h) min_thm = sb_draw.h;
-        int thm_h = (int)(((int64_t)sb_draw.h * view_h) / total_h);
-        if (thm_h < min_thm) thm_h = min_thm;
-        if (thm_h > sb_draw.h) thm_h = sb_draw.h;
-        int avail = sb_draw.h - thm_h;
-        int thm_y = sb_draw.y + (max_scroll > 0 ? (int)(((int64_t)avail * scroll_px) / max_scroll) : 0);
-
-        if (sb_drag) {
-            if (ui->mouse_down && !ui->mouse_released) {
-                if (avail > 0) {
-                    int rel = clamp_int((ui->mouse_y - ui->scroll_drag_offset) - sb_draw.y, 0, avail);
-                    scroll_px = clamp_int((int)(((int64_t)rel * max_scroll + avail / 2) / avail),
-                                          0, max_scroll);
-                }
-                ui->cursor = KBIT_CURSOR_GRABBING;
-                ui->wants_redraw = true;
-            } else {
-                ui->scroll_drag_id[0] = '\0';
-                sb_drag = false;
-            }
-        } else if (ui->mouse_in && kbit_rect_contains(sb_hit, ui->mouse_x, ui->mouse_y)) {
-            sb_hov = true;
-            if (ui->mouse_pressed) {
-                if (ui->mouse_y >= thm_y && ui->mouse_y < thm_y + thm_h) {
-                    snprintf(ui->scroll_drag_id, sizeof(ui->scroll_drag_id), "%s", sb_id);
-                    ui->scroll_drag_offset = ui->mouse_y - thm_y;
-                    ui->scroll_drag_start_off = scroll_px;
-                    sb_drag = true;
-                    ui->cursor = KBIT_CURSOR_GRABBING;
-                    ui->wants_redraw = true;
-                } else {
-                    int page = (view_h > 16 * sc) ? (view_h * 7 / 8) : view_h;
-                    scroll_px = clamp_int(ui->mouse_y < thm_y ? scroll_px - page : scroll_px + page,
-                                          0, max_scroll);
-                    ui->wants_redraw = true;
-                }
-            }
-        }
-        if (!sb_drag && ui->mouse_in && kbit_rect_contains(list_rect, ui->mouse_x, ui->mouse_y) &&
-            ui->scroll_delta != 0.0 && max_scroll > 0) {
-            int step = (int)(ui->scroll_delta * (double)L->set_row_h * 1.5);
-            if (step == 0) step = ui->scroll_delta > 0.0 ? 1 : -1;
-            scroll_px = clamp_int(scroll_px + step, 0, max_scroll);
-            ui->wants_redraw = true;
-        }
+        *set_scroll_px = settings_vidx_for_row(st->settings_scroll, false) * rh;
     }
 
-    int list_end = L->set_list_y + view_h;
+    bool editing_new = (st->edit_target == EDIT_SET_NEW_EXT || st->edit_target == EDIT_SET_NEW_EXT_DIR);
+    int new_vidx = settings_vidx_for_row((size_t)SET_ROW_EXT_BASE + ext_cnt, true);
+    int avail_h = bl->bounds.h - SETTINGS_TOP_H * sc;
+    bool new_vis_guess = false;
+    if (editing_new && avail_h >= rh) {
+        int ny = new_vidx * rh - *set_scroll_px;
+        new_vis_guess = (ny >= 0 && ny + rh <= avail_h);
+    }
+    int list_h = (editing_new && !new_vis_guess && avail_h >= 2 * rh) ? (avail_h - rh) : 0;
+
+    kbit_scroll_state_t lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.scroll_px = *set_scroll_px;
+    lst.selected_idx = settings_vidx_for_row(st->settings_sel, true);
+    kbit_scroll_list_begin(ui, "settings_list", &lst, total_vrows, SET_ROW_H, list_h);
+
+    kbit_layout_t *cur_lay = &ui->stack[ui->stack_depth - 1];
+    int saved_parent = cur_lay->node_idx;
+    cur_lay->node_idx = lst.list_node_idx;
+
+    int pad_x = PAD_X * sc;
+    int sb_reserve = ((int64_t)total_vrows * rh > lst.list_rect.h) ? 8 * sc : 0;
+    int lx = lst.list_rect.x;
+    int row_w = lst.list_rect.w - sb_reserve;
+    int content_r = lx + row_w - pad_x;
     int del_w = kbit_font_text_width("[x]", sc) + 8 * sc;
     int del_h = 20 * sc;
     int label_col = 180 * sc;
-    if (label_col > (content_r - L->pad_x) / 2) label_col = (content_r - L->pad_x) / 2;
-    int val_x = L->pad_x + label_col;
-    bool drew_new_ext_row = false;
+    if (label_col > (content_r - (lx + pad_x)) / 2) label_col = (content_r - (lx + pad_x)) / 2;
+    int val_x = lx + pad_x + label_col;
+    bool drew_new_ext = false;
     size_t first_vis_row = 0;
     bool got_first_vis = false;
 
-    kbit_rect_t prev_clip = kbit_canvas_clip(c, list_rect);
-    int y = L->set_list_y - scroll_px;
-    int prev_sec = -1;
+    for (int vidx = lst.visible_first; vidx < lst.visible_last; vidx++) {
+        int ry = lst.list_rect.y + vidx * rh - lst.scroll_px;
+        if (ry + rh <= lst.list_rect.y || ry >= lst.list_rect.y + lst.list_rect.h) continue;
 
-    for (size_t row = 0; row < total; row++) {
-        int sec = settings_section_for_row(row);
-        if (sec != prev_sec) {
-            if (y + L->set_hdr_h > L->set_list_y && y < list_end) {
-                if (y > L->set_list_y) {
-                    kbit_draw_hline(c, 0, y, c->w - sb_reserve, t->hairline, sc);
-                }
-                int hty = y + (L->set_hdr_h - KBIT_FONT_H * sc) / 2 + sc;
-                kbit_draw_text_clipped(c, L->pad_x, hty, content_r - L->pad_x,
-                                       settings_section_title(sec), t->text_dim);
-                kbit_draw_hline(c, L->pad_x, y + L->set_hdr_h - sc,
-                                content_r - L->pad_x, t->hairline, sc);
+        bool is_hdr = false;
+        const char *hdr_title = NULL;
+        size_t row = 0;
+        if (!settings_vidx_decode(vidx, ext_cnt, &is_hdr, &hdr_title, &row)) continue;
+
+        if (is_hdr) {
+            if (ry > lst.list_rect.y) {
+                kbit_draw_hline(c, lx, ry, row_w, t->hairline, sc);
             }
-            y += L->set_hdr_h;
-            prev_sec = sec;
+            int hty = ry + (rh - KBIT_FONT_H * sc) / 2 + sc;
+            kbit_draw_text_clipped(c, lx + pad_x, hty, content_r - (lx + pad_x),
+                                   hdr_title, t->text_dim);
+            kbit_draw_hline(c, lx + pad_x, ry + rh - sc, content_r - (lx + pad_x), t->hairline, sc);
+            continue;
         }
 
-        int ry = y;
-        int rh = L->set_row_h;
-        y += rh;
-
-        if (ry + rh <= L->set_list_y || ry >= list_end) continue;
         if (!got_first_vis) {
             first_vis_row = row;
             got_first_vis = true;
@@ -2201,7 +1791,7 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
         kbit_rect_t del_rect = { 0, 0, 0, 0 };
         if (row >= (size_t)SET_ROW_EXT_BASE && row < (size_t)SET_ROW_EXT_BASE + ext_cnt) {
             int dx = content_r - del_w;
-            if (dx > L->pad_x + 40 * sc) {
+            if (dx > lx + pad_x + 40 * sc) {
                 has_del = true;
                 del_rect = (kbit_rect_t){ dx, ry + (rh - del_h) / 2, del_w, del_h };
             }
@@ -2209,43 +1799,39 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
 
         bool editing = settings_row_is_editing(st, row, ext_cnt);
         bool selected = (row == st->settings_sel);
-
         bool value_selectable = !editing && (
             (row == SET_ROW_PRIV_PROXY_URL && st->settings.privacy.proxy_url[0]) ||
             (row == SET_ROW_PRIV_DOH_URL && st->settings.privacy.doh_url[0]) ||
             (row >= (size_t)SET_ROW_CAT_BASE && row < (size_t)SET_ROW_EXT_BASE + ext_cnt));
 
-        int full_hit_w = has_del ? (del_rect.x - 4 * sc) : (c->w - sb_reserve);
-        if (full_hit_w < 0) full_hit_w = 0;
-        int row_hit_w = value_selectable ? (val_x - 4 * sc) : full_hit_w;
+        int full_hit_w = has_del ? (del_rect.x - 4 * sc - lx) : row_w;
+        int row_hit_w = value_selectable ? (val_x - 4 * sc - lx) : full_hit_w;
         if (row_hit_w < 0) row_hit_w = 0;
 
         bool hov = false;
-        if (!editing && !sb_drag) {
+        if (!editing) {
             char rid[32];
             snprintf(rid, sizeof(rid), "set_row_%zu", row);
-            hov = reg_region_clipped(ui, rid, rid, (kbit_rect_t){ 0, ry, row_hit_w, rh },
-                                     list_rect, false, hit, HIT_SETTINGS_ROW, (int)row);
+            hov = reg_hit(ui, rid, rid, (kbit_rect_t){ lx, ry, row_hit_w, rh },
+                          lst.list_rect, hit, HIT_SETTINGS_ROW, (int)row);
         }
 
         bool del_hov = false;
-        if (has_del && !sb_drag) {
+        if (has_del) {
             int ext_idx = (int)(row - (size_t)SET_ROW_EXT_BASE);
             char did[32];
             snprintf(did, sizeof(did), "set_del_%d", ext_idx);
-            del_hov = reg_region_clipped(ui, did, "[x]", del_rect, list_rect,
-                                         false, hit, HIT_SETTINGS_DEL_BTN, ext_idx);
+            del_hov = reg_hit(ui, did, "[x]", del_rect, lst.list_rect,
+                              hit, HIT_SETTINGS_DEL_BTN, ext_idx);
         }
 
-        kbit_rect_t row_bg = { 0, ry, c->w - sb_reserve, rh };
+        kbit_rect_t rr = { lx, ry, row_w, rh };
         if (selected) {
-            kbit_draw_rect(c, row_bg, t->row_sel);
-            kbit_draw_vline(c, 0, ry, rh, t->accent, 2 * sc);
-        } else if (hov) {
-            kbit_draw_rect(c, row_bg, t->row_hover);
-            kbit_draw_hline(c, L->pad_x, ry + rh - sc, content_r - L->pad_x, t->row_sep, sc);
+            kbit_draw_rect(c, rr, t->row_sel);
+            kbit_draw_vline(c, lx, ry, rh, t->accent, 2 * sc);
         } else {
-            kbit_draw_hline(c, L->pad_x, ry + rh - sc, content_r - L->pad_x, t->row_sep, sc);
+            if (hov) kbit_draw_rect(c, rr, t->row_hover);
+            kbit_draw_hline(c, lx + pad_x, ry + rh - sc, content_r - (lx + pad_x), t->row_sep, sc);
         }
 
         int ty = ry + (rh - KBIT_FONT_H * sc) / 2;
@@ -2253,7 +1839,7 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
         int val_w = val_r - val_x;
 
         if (row == (size_t)SET_ROW_EXT_BASE + ext_cnt) {
-            drew_new_ext_row = true;
+            drew_new_ext = true;
             if (editing) {
                 char prompt[KDOWN_MAX_STR + 16];
                 if (st->edit_target == EDIT_SET_NEW_EXT) {
@@ -2265,19 +1851,17 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
                     snprintf(prompt, sizeof(prompt), "%s",
                              st->edit_prompt[0] ? st->edit_prompt : "Folder: ");
                 }
-                kbit_rect_t box = { L->pad_x, ry + 3 * sc, content_r - L->pad_x, rh - 6 * sc };
-                if (box.y >= L->set_list_y && box.y + box.h <= list_end) {
-                    place_text_input(ui, "edit_set_new_ext", box, edit_buf, edit_cap,
-                                     prompt, NULL, false, hit);
+                kbit_rect_t box = { lx + pad_x, ry + 3 * sc, content_r - (lx + pad_x), rh - 6 * sc };
+                if (box.y >= lst.list_rect.y && box.y + box.h <= lst.list_rect.y + lst.list_rect.h) {
+                    run_text_input_in(ui, "edit_set_new_ext", box, edit_buf, edit_cap, prompt, hit);
                 }
             } else {
                 const char *add_lbl = "[+ Add extension rule]";
-                kbit_draw_text_clipped(c, L->pad_x, ty, content_r - L->pad_x, add_lbl,
+                kbit_draw_text_clipped(c, lx + pad_x, ty, content_r - (lx + pad_x), add_lbl,
                                        (selected || hov) ? t->text_pri : t->text_sec);
-                const char *key_hint = "a";
-                int kw = kbit_font_text_width(key_hint, sc);
-                if (content_r - kw > L->pad_x + kbit_font_text_width(add_lbl, sc) + 12 * sc) {
-                    kbit_draw_text(c, content_r - kw, ty, key_hint, t->text_dim);
+                int kw = kbit_font_text_width("a", sc);
+                if (content_r - kw > lx + pad_x + kbit_font_text_width(add_lbl, sc) + 12 * sc) {
+                    kbit_draw_text(c, content_r - kw, ty, "a", t->text_dim);
                 }
             }
             continue;
@@ -2299,15 +1883,15 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
             lbl = lbl_buf;
         }
 
-        kbit_draw_text_clipped(c, L->pad_x, ty, label_col - 10 * sc, lbl,
+        kbit_draw_text_clipped(c, lx + pad_x, ty, label_col - 10 * sc, lbl,
                                selected ? t->text_pri : t->text_sec);
 
         if (editing && val_w > 24 * sc) {
             kbit_rect_t box = { val_x, ry + 3 * sc, val_w, rh - 6 * sc };
-            if (box.y >= L->set_list_y && box.y + box.h <= list_end) {
+            if (box.y >= lst.list_rect.y && box.y + box.h <= lst.list_rect.y + lst.list_rect.h) {
                 char eid[32];
                 snprintf(eid, sizeof(eid), "edit_set_row_%zu", row);
-                place_text_input(ui, eid, box, edit_buf, edit_cap, NULL, NULL, false, hit);
+                run_text_input_in(ui, eid, box, edit_buf, edit_cap, NULL, hit);
             }
         } else if (val_w > 0) {
             char val_buf[KDOWN_MAX_URL + 64];
@@ -2371,8 +1955,8 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
             if (value_selectable && val_buf[0]) {
                 char vid[32];
                 snprintf(vid, sizeof(vid), "set_val_%zu", row);
-                place_selectable_label(ui, vid, (kbit_rect_t){ val_x, ry, val_w, rh },
-                                       list_rect, val_buf, val_col);
+                draw_sel_label_in(ui, vid, (kbit_rect_t){ val_x, ry, val_w, rh },
+                                  lst.list_rect, val_buf, val_col);
             } else {
                 kbit_draw_text_clipped(c, val_x, ty, val_w, val_buf, val_col);
             }
@@ -2387,15 +1971,14 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
         }
     }
 
-    kbit_canvas_unclip(c, prev_clip);
+    cur_lay->node_idx = saved_parent;
+    kbit_scroll_list_end(ui, &lst);
 
-    if (!drew_new_ext_row &&
-        (st->edit_target == EDIT_SET_NEW_EXT || st->edit_target == EDIT_SET_NEW_EXT_DIR) &&
-        L->set_list_h >= L->set_row_h) {
-        int by = L->set_list_y + L->set_list_h - L->set_row_h;
-        kbit_draw_rect(c, (kbit_rect_t){ 0, by, c->w, L->set_row_h }, t->row_sel);
-        kbit_draw_hline(c, 0, by, c->w, t->hairline, sc);
-        kbit_draw_vline(c, 0, by, L->set_row_h, t->accent, 2 * sc);
+    if (!drew_new_ext && editing_new && list_h > 0) {
+        kbit_row_begin(ui, "set_new_ext_bar", SET_ROW_H, 6);
+        draw_bar_strip(ui, false, true);
+        kbit_layout_t *nl = &ui->stack[ui->stack_depth - 1];
+        nl->cur_x += pad_x;
         char prompt[KDOWN_MAX_STR + 16];
         if (st->edit_target == EDIT_SET_NEW_EXT) {
             snprintf(prompt, sizeof(prompt), "%s",
@@ -2404,18 +1987,16 @@ static void render_settings(kbit_ui_t *ui, const ui_layout_t *L,
             snprintf(prompt, sizeof(prompt), ".%s -> ",
                      st->new_ext_pending[0] ? st->new_ext_pending : "ext");
         }
-        kbit_rect_t box = { L->pad_x, by + 3 * sc, c->w - 2 * L->pad_x, L->set_row_h - 6 * sc };
-        place_text_input(ui, "edit_set_new_ext", box, edit_buf, edit_cap,
-                         prompt, NULL, false, hit);
+        kbit_rect_t box = { nl->cur_x, nl->bounds.y + 3 * sc,
+                            (nl->bounds.x + nl->bounds.w) - nl->cur_x - pad_x,
+                            nl->bounds.h - 6 * sc };
+        run_text_input_in(ui, "edit_set_new_ext", box, edit_buf, edit_cap, prompt, hit);
+        kbit_row_end(ui);
     }
 
-    if (has_sb) {
-        uint32_t thm = sb_drag ? t->text_sec : (sb_hov ? t->text_dim : t->scroll_thm);
-        kbit_draw_scrollbar(c, sb_draw, total_h, view_h, scroll_px, t->scroll_trk, thm);
-    }
-
-    *set_scroll_px = scroll_px;
-    st->settings_scroll = (scroll_px == 0) ? 0 : first_vis_row;
+    kbit_body_end(ui);
+    *set_scroll_px = lst.scroll_px;
+    st->settings_scroll = (lst.scroll_px == 0) ? 0 : first_vis_row;
 }
 
 static void ui_draw_impl(kbit_ui_t *ui, kdown_state_t *st, char *edit_buf,
@@ -2428,31 +2009,31 @@ static void ui_draw_impl(kbit_ui_t *ui, kdown_state_t *st, char *edit_buf,
     }
     if (!ui || !st || ui->canvas.w <= 0 || ui->canvas.h <= 0) return;
 
-    int top_y = (ui->stack_depth > 0) ? ui->stack[ui->stack_depth - 1].cur_y : 0;
-    if (top_y < 0) top_y = 0;
-    if (top_y >= ui->canvas.h) return;
+    picker_opts_t po;
+    compute_picker_opts(st, &po);
 
-    ui_layout_t L;
-    compute_layout(&L, &ui->theme, ui->canvas.w, ui->canvas.h, top_y, ui->canvas.scale, st);
-
-    render_top_bar(ui, &L, st, out_clicked);
+    render_top_bar(ui, st, out_clicked);
 
     switch (st->mode) {
         case MODE_DOWNLOADS:
-            render_downloads(ui, &L, st, dl_scroll_px, out_clicked);
+            render_downloads(ui, st, dl_scroll_px, out_clicked);
             break;
         case MODE_PROBING:
-            render_probing(ui, &L, st, out_clicked);
+            render_probing(ui, st, out_clicked);
             break;
         case MODE_PICKER:
-            render_picker(ui, &L, st, edit_buf, edit_cap, cand_scroll_px, out_clicked);
+            if (st->picker_kind == DL_KIND_FILE) {
+                render_picker_file(ui, st, edit_buf, edit_cap, out_clicked);
+            } else {
+                render_picker_media(ui, &po, st, edit_buf, edit_cap, cand_scroll_px, out_clicked);
+            }
             break;
         case MODE_SETTINGS:
-            render_settings(ui, &L, st, edit_buf, edit_cap, set_scroll_px, out_clicked);
+            render_settings(ui, st, edit_buf, edit_cap, set_scroll_px, out_clicked);
             break;
     }
 
-    render_bot_bar(ui, &L, st);
+    render_bot_bar(ui, st, &po);
 }
 
 void ui_draw(kbit_ui_t *ui, kdown_state_t *st, kdown_hit_t *out_clicked) {

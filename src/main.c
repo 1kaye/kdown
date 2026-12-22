@@ -176,23 +176,9 @@ static void clamp_scroll(size_t count, size_t sel, size_t *scroll, int vis_rows)
 
 static int settings_scroll_px_for_row(size_t row, int scale) {
     int sc = scale > 0 ? scale : 1;
-    int hdr_h = 24 * sc;
-    int row_h = 30 * sc;
-    int y = 0;
-    int prev_sec = -1;
-    for (size_t i = 0; i <= row; i++) {
-        int sec = (i < (size_t)SET_ROW_CAT_BASE) ? 0 :
-                  (i < (size_t)SET_ROW_EXT_BASE ? 1 : 2);
-        if (sec != prev_sec) {
-            if (i == row) return y;
-            y += hdr_h;
-            prev_sec = sec;
-        } else if (i == row) {
-            return y;
-        }
-        y += row_h;
-    }
-    return y;
+    size_t off = (row >= (size_t)SET_ROW_EXT_BASE) ? 2 :
+                 (row >= (size_t)SET_ROW_CAT_BASE ? 1 : 0);
+    return (int)((row + off) * (size_t)(29 * sc));
 }
 
 static void update_title(kdown_app_t *app) {

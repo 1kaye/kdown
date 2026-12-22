@@ -1064,7 +1064,7 @@ static void test_kbit_headless_ui_and_lint(void) {
     assert(kbit_test_find(&t, "privacy_badge") != NULL);
     const kbit_node_t *set_btn = kbit_test_find(&t, "btn_settings");
     assert(set_btn != NULL);
-    assert(set_btn->rect.x + set_btn->rect.w == KDOWN_DEFAULT_W - 14);
+    assert(set_btn->rect.x + set_btn->rect.w == KDOWN_DEFAULT_W - 8);
     assert(kbit_test_find(&t, "dir_bar") == NULL);
     assert(kbit_test_find(&t, "edit_top_dir") == NULL);
 
