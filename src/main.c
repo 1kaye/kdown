@@ -244,6 +244,9 @@ static void cycle_picker_quality(kdown_state_t *st, int dir) {
     }
     int next = (cur + dir + n) % n;
     st->quality = avail[next];
+    if (st->quality != QUAL_AUDIO) {
+        st->last_video_quality = st->quality;
+    }
 }
 
 static bool select_picker_quality_slot(kdown_state_t *st, int slot) {
@@ -253,14 +256,54 @@ static bool select_picker_quality_slot(kdown_state_t *st, int slot) {
     int seen = 0;
     for (int i = 0; i < QUAL_COUNT; i++) {
         kdown_quality_t q = (kdown_quality_t)i;
+        if (q == QUAL_AUDIO) continue;
         if (!ytdlp_quality_available(q, max_h, audio_only)) continue;
         if (seen == slot) {
             st->quality = q;
+            st->last_video_quality = q;
             return true;
         }
         seen++;
     }
     return false;
+}
+
+static void toggle_picker_media_mode(kdown_state_t *st, bool audio_mode) {
+    if (!st || st->picker_kind != DL_KIND_MEDIA) return;
+    if (audio_mode) {
+        if (st->quality != QUAL_AUDIO) {
+            st->last_video_quality = st->quality;
+        }
+        st->quality = QUAL_AUDIO;
+    } else {
+        kdown_quality_t q = st->last_video_quality;
+        if (q == QUAL_AUDIO || q >= QUAL_COUNT) q = QUAL_BEST;
+        bool audio_only = false;
+        int max_h = ytdlp_picker_max_height(st, &audio_only);
+        st->quality = ytdlp_clamp_quality(q, max_h, audio_only);
+        if (st->quality == QUAL_AUDIO) st->quality = QUAL_BEST;
+    }
+}
+
+static void move_picker_selection(kdown_state_t *st, int dir, int scale, int vis) {
+    if (!st || st->cand_count == 0) return;
+    size_t vis_map[KDOWN_MAX_CANDIDATES];
+    size_t vis_cnt = 0;
+    size_t n = st->cand_count > KDOWN_MAX_CANDIDATES ? KDOWN_MAX_CANDIDATES : st->cand_count;
+    int cur = -1;
+    for (size_t i = 0; i < n; i++) {
+        if (ui_cand_matches_filter(&st->cands[i], st->cand_filter)) {
+            if (i == st->cand_sel) cur = (int)vis_cnt;
+            vis_map[vis_cnt++] = i;
+        }
+    }
+    if (vis_cnt == 0) return;
+    int next = (cur < 0) ? 0 : cur + dir;
+    if (next < 0) next = 0;
+    if ((size_t)next >= vis_cnt) next = (int)vis_cnt - 1;
+    st->cand_sel = vis_map[next];
+    clamp_scroll_px(vis_cnt, (size_t)next, &st->cand_scroll,
+                    &st->cand_scroll_px, KDOWN_CAND_ROW_H * scale, vis);
 }
 
 static void refresh_picker_media_destinations(kdown_app_t *app) {
@@ -269,11 +312,19 @@ static void refresh_picker_media_destinations(kdown_app_t *app) {
     clamp_picker_quality(st);
     if (st->picker_dest_override[0]) return;
     for (size_t i = 0; i < st->cand_count; i++) {
-        if (st->cands[i].kind == DL_KIND_MEDIA) {
+        kdown_candidate_t *c = &st->cands[i];
+        if (c->kind == DL_KIND_MEDIA) {
+            char fallback_name[KDOWN_MAX_EXT + 8];
+            const char *fname = c->filename[0] ? c->filename : NULL;
+            if (!fname && ytdlp_candidate_is_gif(c)) {
+                snprintf(fallback_name, sizeof(fallback_name), "image.%s",
+                         c->ext[0] ? c->ext : "gif");
+                fname = fallback_name;
+            }
             rules_resolve_dir(&st->settings, DL_KIND_MEDIA, st->quality,
-                              NULL, st->cands[i].url,
-                              st->cands[i].dest_dir, sizeof(st->cands[i].dest_dir),
-                              st->cands[i].rule_label, sizeof(st->cands[i].rule_label));
+                              fname, c->url,
+                              c->dest_dir, sizeof(c->dest_dir),
+                              c->rule_label, sizeof(c->rule_label));
         }
     }
 }
@@ -654,6 +705,7 @@ static void commit_edit(kdown_app_t *app) {
                                   st->download_dir, prompt, false);
             break;
         }
+        case EDIT_PICKER_FILTER:
         case EDIT_NONE:
             break;
     }
@@ -689,6 +741,9 @@ static void start_selected_downloads(kdown_app_t *app) {
             if (dl) {
                 if (c->filename[0]) {
                     snprintf(dl->filename, sizeof(dl->filename), "%s", c->filename);
+                }
+                if (c->rule_label[0]) {
+                    snprintf(dl->rule_label, sizeof(dl->rule_label), "%s", c->rule_label);
                 }
                 dl->sub_known = c->sub_known;
                 dl->has_manual_subs = c->has_manual_subs;
@@ -729,6 +784,7 @@ static void start_selected_downloads(kdown_app_t *app) {
 
     bool was_file = (st->picker_kind == DL_KIND_FILE);
     kdown_state_clear_candidates(st);
+    st->cand_filter[0] = '\0';
     st->mode = MODE_DOWNLOADS;
     if (st->dl_count > 0) {
         st->dl_sel = st->dl_count - 1;
@@ -853,12 +909,22 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             if (st->edit_target != EDIT_NONE) cancel_edit(app);
             toggle_settings_mode(app);
             break;
+        case HIT_MODE_PILL:
+            if (hit.index == 0 || hit.index == 1) {
+                toggle_picker_media_mode(st, hit.index == 1);
+                refresh_picker_media_destinations(app);
+                mark_dirty(app);
+            }
+            break;
         case HIT_QUALITY_PILL:
             if (hit.index >= 0 && hit.index < QUAL_COUNT) {
                 bool audio_only = false;
                 int max_h = ytdlp_picker_max_height(st, &audio_only);
                 if (ytdlp_quality_available((kdown_quality_t)hit.index, max_h, audio_only)) {
                     st->quality = (kdown_quality_t)hit.index;
+                    if (st->quality != QUAL_AUDIO) {
+                        st->last_video_quality = st->quality;
+                    }
                     refresh_picker_media_destinations(app);
                     mark_dirty(app);
                 }
@@ -921,17 +987,36 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             break;
         }
         case HIT_SELECT_ALL_BTN: {
-            bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
-            for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
+            for (size_t i = 0; i < st->cand_count; i++) {
+                if (ui_cand_matches_filter(&st->cands[i], st->cand_filter)) {
+                    st->cands[i].selected = true;
+                }
+            }
             refresh_picker_media_destinations(app);
             mark_dirty(app);
             break;
         }
-        case HIT_CAND_ROW:
+        case HIT_SELECT_NONE_BTN: {
+            for (size_t i = 0; i < st->cand_count; i++) {
+                if (ui_cand_matches_filter(&st->cands[i], st->cand_filter)) {
+                    st->cands[i].selected = false;
+                }
+            }
+            refresh_picker_media_destinations(app);
+            mark_dirty(app);
+            break;
+        }
+        case HIT_CAND_CHECK:
             if (hit.index >= 0 && (size_t)hit.index < st->cand_count) {
                 st->cand_sel = (size_t)hit.index;
                 st->cands[hit.index].selected = !st->cands[hit.index].selected;
                 refresh_picker_media_destinations(app);
+                mark_dirty(app);
+            }
+            break;
+        case HIT_CAND_ROW:
+            if (hit.index >= 0 && (size_t)hit.index < st->cand_count) {
+                st->cand_sel = (size_t)hit.index;
                 mark_dirty(app);
             }
             break;
@@ -963,6 +1048,7 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
                 mark_dirty(app);
             } else if (st->mode == MODE_PICKER) {
                 kdown_state_clear_candidates(st);
+                st->cand_filter[0] = '\0';
                 st->mode = MODE_DOWNLOADS;
                 update_title(app);
                 mark_dirty(app);
@@ -990,12 +1076,29 @@ static void handle_ui_hit(kdown_app_t *app, kdown_hit_t hit) {
             }
             break;
         case HIT_EDIT_SUBMIT:
-            if (st->edit_target != EDIT_NONE) commit_edit(app);
+            if (st->edit_target == EDIT_PICKER_FILTER) {
+                st->edit_target = EDIT_NONE;
+                kbit_ui_clear_focus(&app->ui);
+                mark_dirty(app);
+            } else if (st->edit_target != EDIT_NONE) {
+                commit_edit(app);
+            }
             break;
         case HIT_EDIT_CANCEL:
-            if (st->edit_target != EDIT_NONE) cancel_edit(app);
+            if (st->edit_target == EDIT_PICKER_FILTER) {
+                st->edit_target = EDIT_NONE;
+                kbit_ui_clear_focus(&app->ui);
+                mark_dirty(app);
+            } else if (st->edit_target != EDIT_NONE) {
+                cancel_edit(app);
+            }
             break;
         case HIT_EDIT_ACTIVE:
+            if (hit.index == 1) {
+                st->edit_target = EDIT_PICKER_FILTER;
+                mark_dirty(app);
+            }
+            break;
         case HIT_NONE:
             break;
     }
@@ -1017,7 +1120,12 @@ static void draw_kdown_ui(kbit_ui_t *ui, void *user) {
         handle_ui_hit(app, hit);
         ui->wants_redraw = true;
     } else if (ui->mouse_pressed && app->st.edit_target != EDIT_NONE) {
-        cancel_edit(app);
+        if (app->st.edit_target == EDIT_PICKER_FILTER) {
+            app->st.edit_target = EDIT_NONE;
+            kbit_ui_clear_focus(&app->ui);
+        } else {
+            cancel_edit(app);
+        }
         ui->wants_redraw = true;
     }
 }
@@ -1030,6 +1138,28 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
     kdown_state_t *st = &app->st;
 
     if (st->edit_target != EDIT_NONE) {
+        if (st->edit_target == EDIT_PICKER_FILTER) {
+            if (sym == KBIT_KEY_ESCAPE) {
+                st->cand_filter[0] = '\0';
+                st->cand_scroll = 0;
+                st->cand_scroll_px = 0;
+                st->edit_target = EDIT_NONE;
+                kbit_ui_clear_focus(&app->ui);
+                mark_dirty(app);
+                return;
+            }
+            if (sym == KBIT_KEY_RETURN || sym == KBIT_KEY_KP_ENTER) {
+                st->edit_target = EDIT_NONE;
+                kbit_ui_clear_focus(&app->ui);
+                mark_dirty(app);
+                return;
+            }
+            kbit_ui_key(&app->ui, sym, mods, utf8);
+            st->cand_scroll = 0;
+            st->cand_scroll_px = 0;
+            mark_dirty(app);
+            return;
+        }
         kbit_ui_key(&app->ui, sym, mods, utf8);
         mark_dirty(app);
         return;
@@ -1147,7 +1277,15 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
     if (st->mode == MODE_PICKER) {
         int vis = ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER);
         if (sym == KBIT_KEY_ESCAPE) {
+            if (st->cand_filter[0]) {
+                st->cand_filter[0] = '\0';
+                st->cand_scroll = 0;
+                st->cand_scroll_px = 0;
+                mark_dirty(app);
+                return;
+            }
             kdown_state_clear_candidates(st);
+            st->cand_filter[0] = '\0';
             st->mode = MODE_DOWNLOADS;
             update_title(app);
             mark_dirty(app);
@@ -1155,6 +1293,12 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
         }
         if (sym == KBIT_KEY_RETURN || sym == KBIT_KEY_KP_ENTER) {
             start_selected_downloads(app);
+            return;
+        }
+        if (st->cand_count > 1 && sym == '/') {
+            st->edit_target = EDIT_PICKER_FILTER;
+            kbit_ui_set_focus(&app->ui, "cand_filter");
+            mark_dirty(app);
             return;
         }
         if (st->cand_count > 0 &&
@@ -1174,22 +1318,20 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
             return;
         }
         if (st->picker_kind == DL_KIND_MEDIA) {
+            if (sym == 'v' || sym == 'V') {
+                toggle_picker_media_mode(st, st->quality != QUAL_AUDIO);
+                refresh_picker_media_destinations(app);
+                mark_dirty(app);
+                return;
+            }
             if (sym == KBIT_KEY_DOWN || sym == 'j') {
-                if (st->cand_count > 0 && st->cand_sel + 1 < st->cand_count) {
-                    st->cand_sel++;
-                    clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
-                                    &st->cand_scroll_px, 46 * app->ui_scale, vis);
-                    mark_dirty(app);
-                }
+                move_picker_selection(st, 1, app->ui_scale, vis);
+                mark_dirty(app);
                 return;
             }
             if (sym == KBIT_KEY_UP || sym == 'k') {
-                if (st->cand_sel > 0) {
-                    st->cand_sel--;
-                    clamp_scroll_px(st->cand_count, st->cand_sel, &st->cand_scroll,
-                                    &st->cand_scroll_px, 46 * app->ui_scale, vis);
-                    mark_dirty(app);
-                }
+                move_picker_selection(st, -1, app->ui_scale, vis);
+                mark_dirty(app);
                 return;
             }
             if (sym == KBIT_KEY_SPACE) {
@@ -1201,8 +1343,19 @@ static void on_key(void *user, uint32_t sym, uint32_t utf32, uint32_t mods, cons
                 return;
             }
             if (sym == 'a') {
-                bool any_unselected = (kdown_state_selected_cand_count(st) < st->cand_count);
-                for (size_t i = 0; i < st->cand_count; i++) st->cands[i].selected = any_unselected;
+                size_t vis_total = 0, vis_sel = 0;
+                for (size_t i = 0; i < st->cand_count; i++) {
+                    if (ui_cand_matches_filter(&st->cands[i], st->cand_filter)) {
+                        vis_total++;
+                        if (st->cands[i].selected) vis_sel++;
+                    }
+                }
+                bool any_unselected = (vis_sel < vis_total);
+                for (size_t i = 0; i < st->cand_count; i++) {
+                    if (ui_cand_matches_filter(&st->cands[i], st->cand_filter)) {
+                        st->cands[i].selected = any_unselected;
+                    }
+                }
                 refresh_picker_media_destinations(app);
                 mark_dirty(app);
                 return;
@@ -1406,7 +1559,7 @@ static void on_resize(void *user, int pw, int ph, int scale_120, int ui_scale) {
                     &app->st.dl_scroll_px, 58 * app->ui_scale,
                     ui_visible_rows(app->ph, app->ui_scale, MODE_DOWNLOADS));
     clamp_scroll_px(app->st.cand_count, app->st.cand_sel, &app->st.cand_scroll,
-                    &app->st.cand_scroll_px, 46 * app->ui_scale,
+                    &app->st.cand_scroll_px, KDOWN_CAND_ROW_H * app->ui_scale,
                     ui_visible_rows(app->ph, app->ui_scale, MODE_PICKER));
     clamp_scroll(kdown_settings_row_count(&app->st), app->st.settings_sel,
                  &app->st.settings_scroll,

@@ -129,14 +129,15 @@ typedef enum {
 
 typedef enum {
     EDIT_NONE = 0,
-    EDIT_PICKER_NAME,      /* inline edit of filename in MODE_PICKER (DL_KIND_FILE) */
-    EDIT_PICKER_DIR,       /* inline edit of destination folder in MODE_PICKER */
-    EDIT_SET_PROXY_URL,    /* inline edit of privacy.proxy_url */
-    EDIT_SET_DOH_URL,      /* inline edit of privacy.doh_url */
-    EDIT_SET_CAT_DIR,      /* inline edit of category folder (edit_index = kdown_cat_t) */
-    EDIT_SET_EXT_DIR,      /* inline edit of ext rule folder (edit_index = rule idx) */
-    EDIT_SET_NEW_EXT,      /* step 1 of adding rule: type extension e.g. ".iso" */
-    EDIT_SET_NEW_EXT_DIR   /* step 2 of adding rule: type folder path */
+    EDIT_PICKER_NAME,
+    EDIT_PICKER_DIR,
+    EDIT_PICKER_FILTER,
+    EDIT_SET_PROXY_URL,
+    EDIT_SET_DOH_URL,
+    EDIT_SET_CAT_DIR,
+    EDIT_SET_EXT_DIR,
+    EDIT_SET_NEW_EXT,
+    EDIT_SET_NEW_EXT_DIR
 } kdown_edit_target_t;
 
 typedef struct {
@@ -237,12 +238,15 @@ typedef struct {
     size_t cand_scroll;
     int cand_scroll_px;
     kdown_quality_t quality;
+    kdown_quality_t last_video_quality;
     kdown_dl_opts_t dl_opts;
     bool picker_opts_open;
     bool has_ffmpeg;
     bool has_ffmpeg_checked;
     kdown_dl_kind_t picker_kind;
     char picker_dest_override[KDOWN_MAX_PATH];
+    float picker_split_ratio;
+    char cand_filter[128];
 
     /* Downloads list */
     kdown_dl_t *dls;
@@ -332,6 +336,8 @@ typedef enum {
     HIT_SETTINGS_BTN,
     HIT_DL_ROW,
     HIT_CAND_ROW,
+    HIT_CAND_CHECK,
+    HIT_MODE_PILL,
     HIT_QUALITY_PILL,
     HIT_VIDEO_FMT_PILL,
     HIT_AUDIO_FMT_PILL,
@@ -341,6 +347,7 @@ typedef enum {
     HIT_META_TOGGLE,
     HIT_THUMB_TOGGLE,
     HIT_SELECT_ALL_BTN,
+    HIT_SELECT_NONE_BTN,
     HIT_DOWNLOAD_BTN,
     HIT_CANCEL_BTN,
     HIT_SETTINGS_ROW,

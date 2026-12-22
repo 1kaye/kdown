@@ -1588,29 +1588,32 @@ static void test_quality_filtering_and_video_rename_suffix(void) {
     assert(kbit_test_find(&t, "qual_pill_3") == NULL); /* 1080p MUST NOT appear */
     assert(kbit_test_find(&t, "qual_pill_4") != NULL); /* 720p */
     assert(kbit_test_find(&t, "qual_pill_5") != NULL); /* 480p */
-    assert(kbit_test_find(&t, "qual_pill_6") != NULL); /* Audio */
+    assert(kbit_test_find(&t, "mode_pills_0") != NULL); /* Video mode */
+    assert(kbit_test_find(&t, "mode_pills_1") != NULL); /* Audio only mode */
 
-    /* Audio-only picker hides all height-capped pills */
+    /* Audio-only picker switches to Audio mode with no video height pills */
     kdown_state_clear_candidates(&st);
     caud.selected = true;
     kdown_state_add_candidate(&st, &caud);
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
-    assert(kbit_test_find(&t, "qual_pill_0") != NULL); /* Best */
-    assert(kbit_test_find(&t, "qual_pill_1") == NULL); /* 4K */
-    assert(kbit_test_find(&t, "qual_pill_2") == NULL); /* 1440p */
-    assert(kbit_test_find(&t, "qual_pill_3") == NULL); /* 1080p */
-    assert(kbit_test_find(&t, "qual_pill_4") == NULL); /* 720p */
-    assert(kbit_test_find(&t, "qual_pill_5") == NULL); /* 480p */
-    assert(kbit_test_find(&t, "qual_pill_6") != NULL); /* Audio */
+    assert(kbit_test_find(&t, "mode_pills_0") != NULL);
+    assert(kbit_test_find(&t, "mode_pills_1") != NULL);
+    assert(kbit_test_find(&t, "qual_pill_0") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_1") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_2") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_3") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_4") == NULL);
+    assert(kbit_test_find(&t, "qual_pill_5") == NULL);
 
-    /* Unknown-height picker falls back to showing all 5 pills */
+    /* Unknown-height picker falls back to showing all video quality pills */
     kdown_state_clear_candidates(&st);
     cunk.selected = true;
     kdown_state_add_candidate(&st, &cunk);
+    st.quality = QUAL_BEST;
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     assert_no_lint_issues(&t.ui);
-    for (int i = 0; i < QUAL_COUNT; i++) {
+    for (int i = 0; i < QUAL_AUDIO; i++) {
         char id[24];
         snprintf(id, sizeof(id), "qual_pill_%d", i);
         assert(kbit_test_find(&t, id) != NULL);
@@ -1966,17 +1969,49 @@ static void test_picker_upgrade_formats_opts_and_snapshots(void) {
     assert(kbit_test_click(&t, "btn_select_all", draw_for_kbit_test, &ctx));
     assert(ctx.last_hit.kind == HIT_SELECT_ALL_BTN);
 
-    /* Missing ffmpeg prevents clicking transcode / meta / thumb / embed-subs */
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "btn_select_none", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_SELECT_NONE_BTN);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "cand_chk_0", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_CAND_CHECK && ctx.last_hit.index == 0);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "cand_row_1", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_CAND_ROW && ctx.last_hit.index == 1);
+
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    assert(kbit_test_click(&t, "mode_pills_1", draw_for_kbit_test, &ctx));
+    assert(ctx.last_hit.kind == HIT_MODE_PILL && ctx.last_hit.index == 1);
+
+    /* Filter input: non-matching filter shows empty state + Clear filter button */
+    snprintf(st.cand_filter, sizeof(st.cand_filter), "zzznomatch");
+    kbit_test_frame(&t, draw_for_kbit_test, &ctx);
+    assert_no_lint_issues(&t.ui);
+    assert(!kbit_ui_overflowed(&t.ui));
+    assert(kbit_test_find(&t, "btn_clear_filter") != NULL);
+    assert(kbit_test_click(&t, "btn_clear_filter", draw_for_kbit_test, &ctx));
+    assert(st.cand_filter[0] == '\0');
+
+    /* Missing ffmpeg prevents disabled transcode / meta / thumb / embed-subs from firing hits */
     st.has_ffmpeg = false;
     st.quality = QUAL_1080P;
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
     ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
-    assert(!kbit_test_click(&t, "sub_pill_2", draw_for_kbit_test, &ctx));
-    assert(!kbit_test_click(&t, "btn_meta_toggle", draw_for_kbit_test, &ctx));
-    assert(!kbit_test_click(&t, "btn_thumb_toggle", draw_for_kbit_test, &ctx));
+    (void)kbit_test_click(&t, "sub_pill_2", draw_for_kbit_test, &ctx);
+    assert(ctx.last_hit.kind == HIT_NONE);
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    (void)kbit_test_click(&t, "btn_meta_toggle", draw_for_kbit_test, &ctx);
+    assert(ctx.last_hit.kind == HIT_NONE);
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    (void)kbit_test_click(&t, "btn_thumb_toggle", draw_for_kbit_test, &ctx);
+    assert(ctx.last_hit.kind == HIT_NONE);
     st.quality = QUAL_AUDIO;
     kbit_test_frame(&t, draw_for_kbit_test, &ctx);
-    assert(!kbit_test_click(&t, "afmt_pill_1", draw_for_kbit_test, &ctx));
+    ctx.last_hit = (kdown_hit_t){ HIT_NONE, -1 };
+    (void)kbit_test_click(&t, "afmt_pill_1", draw_for_kbit_test, &ctx);
+    assert(ctx.last_hit.kind == HIT_NONE);
 
     /* Optional PNG screenshot generation for visual inspection */
     const char *snap_dir = getenv("KDOWN_SNAP_DIR");
@@ -2022,6 +2057,43 @@ static void test_picker_upgrade_formats_opts_and_snapshots(void) {
         kbit_test_frame(&ts, draw_for_kbit_test, &ctx);
         assert_no_lint_issues(&ts.ui);
         assert(kbit_png_write(path_aud, ts.px, ts.w, ts.h, ts.w));
+
+        /* Single-video card snapshot */
+        char path_single[KDOWN_MAX_PATH];
+        snprintf(path_single, sizeof(path_single), "%s/picker-single-video.png", snap_dir);
+        kdown_state_clear_candidates(&st);
+        st.picker_kind = DL_KIND_MEDIA;
+        st.quality = QUAL_1080P;
+        st.dl_opts.video_fmt = VID_FMT_MP4;
+        st.dl_opts.sub_mode = SUB_EMBED;
+        snprintf(st.dl_opts.sub_lang, sizeof(st.dl_opts.sub_lang), "en");
+        c4k.selected = true;
+        snprintf(c4k.dest_dir, sizeof(c4k.dest_dir), "/home/user/Videos");
+        kdown_state_add_candidate(&st, &c4k);
+        st.cand_sel = 0;
+        kbit_test_frame(&ts, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&ts.ui);
+        assert(kbit_png_write(path_single, ts.px, ts.w, ts.h, ts.w));
+
+        /* 10-video playlist snapshot */
+        char path_pl[KDOWN_MAX_PATH];
+        snprintf(path_pl, sizeof(path_pl), "%s/picker-playlist.png", snap_dir);
+        for (int pi = 1; pi < 10; pi++) {
+            kdown_candidate_t pc = c1440;
+            snprintf(pc.url, sizeof(pc.url), "https://example.com/pl/%d", pi);
+            snprintf(pc.title, sizeof(pc.title), "Episode %02d - Wayland Deep Dive", pi);
+            pc.selected = (pi % 3 == 0);
+            pc.max_height = (pi % 2 == 0) ? 1080 : 720;
+            pc.sub_known = true;
+            pc.has_manual_subs = (pi % 2 == 0);
+            pc.manual_total = pc.has_manual_subs ? 1 : 0;
+            kdown_state_add_candidate(&st, &pc);
+        }
+        st.cand_sel = 0;
+        st.cand_scroll_px = 0;
+        kbit_test_frame(&ts, draw_for_kbit_test, &ctx);
+        assert_no_lint_issues(&ts.ui);
+        assert(kbit_png_write(path_pl, ts.px, ts.w, ts.h, ts.w));
         kbit_test_free(&ts);
     }
 
@@ -2238,6 +2310,177 @@ static void test_subtitles_probe_compat_and_huge_json(void) {
     kdown_state_free(&st);
 }
 
+static void test_gif_routing_and_mixed_page_probe(void) {
+    kdown_settings_t s;
+    rules_default_settings(&s, "/home/tester");
+
+    assert(rules_detect_kind(&s, "https://cdn.example.com/cat.gif", NULL, "media") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://cdn.example.com/cat.GIF?token=1", NULL, "media") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://cdn.example.com/blob", "anim.gif", "media") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://pbs.twimg.com/media/xyz?format=gif&name=orig", NULL, "media") == DL_KIND_FILE);
+    assert(rules_detect_kind(&s, "https://cdn.example.com/clip.mp4", NULL, "media") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://cdn.example.com/clip.mp4?format=gif", NULL, "media") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://example.com/post.html?format=gif", NULL, "media") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://i.imgur.com/abc.gifv", NULL, "media") == DL_KIND_MEDIA);
+    assert(rules_detect_kind(&s, "https://tenor.com/view/cat-1234", NULL, "media") == DL_KIND_MEDIA);
+
+    assert(rules_is_gif_url("https://media.tenor.com/abc/tenor.gif"));
+    assert(rules_is_gif_url("https://media1.giphy.com/media/xyz/giphy.mp4"));
+    assert(rules_is_gif_url("https://thumbs.gfycat.com/Foo-size_restricted.gif"));
+    assert(rules_is_gif_url("https://video.twimg.com/tweet_video/AbCdEf.mp4"));
+    assert(rules_is_gif_url("https://i.imgur.com/abc.gifv"));
+    assert(!rules_is_gif_url("https://video.twimg.com/ext_tw_video/123/pu/vid/720x1280/a.mp4"));
+    assert(!rules_is_gif_url("https://example.com/blog/tenor.com-history.mp4"));
+    assert(!rules_is_gif_url("https://cdn.example.com/file.gif.mp4"));
+
+    char fn[KDOWN_MAX_TITLE];
+    rules_filename_from_url("https://pbs.twimg.com/media/xyz?format=gif&name=orig", fn, sizeof(fn));
+    assert(strcmp(fn, "xyz.gif") == 0);
+    rules_filename_from_url("https://example.com/?format=gif", fn, sizeof(fn));
+    assert(strcmp(fn, "download.bin") == 0);
+
+    char dir[KDOWN_MAX_PATH], lbl[KDOWN_MAX_RULE_LABEL];
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_1080P, NULL, "https://cdn.example.com/a.gif",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Pictures") == 0 && strcmp(lbl, "Images") == 0);
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_AUDIO, NULL, "https://cdn.example.com/a.gif?cid=1",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Pictures") == 0 && strcmp(lbl, "Images") == 0);
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_BEST, NULL, "https://video.twimg.com/tweet_video/Abc.mp4",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Pictures") == 0 && strcmp(lbl, "Images") == 0);
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_BEST, NULL, "https://i.imgur.com/abc.gifv",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Pictures") == 0 && strcmp(lbl, "Images") == 0);
+
+    assert(rules_set_ext_rule(&s, "gif", "/home/tester/Pictures/GIFs"));
+    rules_resolve_dir(&s, DL_KIND_MEDIA, QUAL_BEST, NULL, "https://cdn.example.com/a.gif",
+                      dir, sizeof(dir), lbl, sizeof(lbl));
+    assert(strcmp(dir, "/home/tester/Pictures/GIFs") == 0);
+
+    kdown_candidate_t cg;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tFunny Cat\thttps://example.com/view/cat\tNA\t00:03\t480x270\tc1\t270\tgif",
+        "https://example.com/page", &cg));
+    assert(ytdlp_candidate_is_gif(&cg));
+    assert(strcmp(cg.ext, "gif") == 0);
+
+    kdown_candidate_t cg2;
+    assert(ytdlp_parse_probe_line(
+        "KDOWN_ITEM\tCat2\thttps://example.com/page\thttps://cdn.example.com/cat.gif\t00:02\t320x240\tc2\t240\tNA",
+        "https://example.com/page", &cg2));
+    assert(ytdlp_candidate_is_gif(&cg2));
+
+    kdown_dl_opts_t opts;
+    kdown_dl_opts_default(&opts);
+    opts.video_fmt = VID_FMT_MP4;
+    char suf[KDOWN_MAX_EXT + 2];
+    ytdlp_candidate_rename_suffix_ex(&cg, QUAL_1080P, &opts, suf, sizeof(suf));
+    assert(strcmp(suf, ".gif") == 0);
+
+    kdown_state_t dst;
+    kdown_state_init(&dst);
+    rules_default_settings(&dst.settings, "/home/tester");
+    kdown_dl_t *gdl = kdown_state_add_download(
+        &dst, "https://cdn.example.com/funny.gif", "funny.gif", NULL, QUAL_AUDIO);
+    assert(gdl != NULL);
+    assert(strcmp(gdl->dest_dir, "/home/tester/Pictures") == 0);
+    assert(strcmp(gdl->rule_label, "Images") == 0);
+    gdl->opts.audio_fmt = AUD_FMT_MP3;
+    gdl->opts.sub_mode = SUB_EMBED;
+    gdl->opts.embed_metadata = true;
+    gdl->opts.embed_thumbnail = true;
+    ytdlp_argv_t cmd;
+    char err[128];
+    assert(ytdlp_build_dl_argv(gdl, false, false, NULL, "home:/tmp", "temp:/tmp/t", "",
+                               &cmd, err, sizeof(err)));
+    assert(!argv_contains(&cmd, "-f"));
+    assert(!argv_contains(&cmd, "-x"));
+    assert(!argv_contains(&cmd, "--audio-format"));
+    assert(!argv_contains(&cmd, "--merge-output-format"));
+    assert(!argv_contains(&cmd, "--embed-subs"));
+    assert(!argv_contains(&cmd, "--embed-metadata"));
+    assert(!argv_contains(&cmd, "--embed-thumbnail"));
+    kdown_state_free(&dst);
+
+    /* Mixed-page fake yt-dlp probe polls */
+    const char *cases_out[4] = {
+        /* (a) 1 real video + GIF probe items + GIF extras -> ONLY real video kept */
+        "KDOWN_ITEM\tReal Talk\thttps://example.com/v/real\tNA\t08:15\t1920x1080\tr1\t1080\tmp4\t30\tavc1\t52428800\t18\thttps://example.com/t.jpg\tvideo\n"
+        "KDOWN_ITEM\tReact GIF\thttps://media.tenor.com/abc/react.gif\tNA\t00:02\t320x240\tg1\t240\tgif\n"
+        "KDOWN_ITEM\tTweet Loop\thttps://video.twimg.com/tweet_video/Loop1.mp4\tNA\t00:03\t480x480\tg2\t480\tmp4\n",
+        /* (b) 0 yt-dlp + 1 real .mp4 extra + GIF extras -> ONLY .mp4 extra kept */
+        "",
+        /* (c) pure GIF page -> keeps 1 candidate routed to ~/Pictures ("Images") */
+        "KDOWN_ITEM\tPure GIF\thttps://media.giphy.com/media/abc/giphy.gif\tNA\t00:02\t400x300\tpg1\t300\tgif\n",
+        /* (d) 0 yt-dlp + ONLY GIF extras -> drops back to MODE_DOWNLOADS */
+        "",
+    };
+
+    for (int ci = 0; ci < 4; ci++) {
+        int pfd[2];
+        assert(pipe2(pfd, O_CLOEXEC) == 0);
+        int fl = fcntl(pfd[0], F_GETFL, 0);
+        assert(fl >= 0 && fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(pfd[0]);
+            if (cases_out[ci][0]) {
+                ssize_t u = write(pfd[1], cases_out[ci], strlen(cases_out[ci]));
+                (void)u;
+            }
+            close(pfd[1]);
+            _exit(0);
+        }
+        close(pfd[1]);
+
+        kdown_state_t pst;
+        kdown_state_init(&pst);
+        rules_default_settings(&pst.settings, "/home/tester");
+        pst.mode = MODE_PROBING;
+        pst.picker_kind = DL_KIND_MEDIA;
+        snprintf(pst.probe_url, sizeof(pst.probe_url), "https://example.com/post");
+
+        ytdlp_probe_t probe;
+        ytdlp_probe_init(&probe);
+        probe.pid = pid;
+        probe.pipe_fd = pfd[0];
+        probe.active = true;
+        snprintf(probe.extra_urls[probe.extra_count++], KDOWN_MAX_URL,
+                 "https://media.tenor.com/x/sticker.gif");
+        snprintf(probe.extra_urls[probe.extra_count++], KDOWN_MAX_URL,
+                 "https://video.twimg.com/tweet_video/Zzz.mp4");
+        if (ci == 1) {
+            snprintf(probe.extra_urls[probe.extra_count++], KDOWN_MAX_URL,
+                     "https://cdn.example.com/real_video.mp4");
+        }
+
+        bool finished = false;
+        for (int iter = 0; iter < 500 && !finished; iter++) {
+            (void)ytdlp_probe_poll(&probe, &pst, &finished);
+            if (!finished) usleep(1000);
+        }
+        assert(finished);
+
+        if (ci == 0) {
+            assert(pst.mode == MODE_PICKER && pst.cand_count == 1);
+            assert(strcmp(pst.cands[0].url, "https://example.com/v/real") == 0);
+            assert(strcmp(pst.cands[0].dest_dir, "/home/tester/Videos") == 0);
+        } else if (ci == 1) {
+            assert(pst.mode == MODE_PICKER && pst.cand_count == 1);
+            assert(strcmp(pst.cands[0].url, "https://cdn.example.com/real_video.mp4") == 0);
+        } else if (ci == 2) {
+            assert(pst.mode == MODE_PICKER && pst.cand_count == 1);
+            assert(strcmp(pst.cands[0].dest_dir, "/home/tester/Pictures") == 0);
+            assert(strcmp(pst.cands[0].rule_label, "Images") == 0);
+        } else {
+            assert(pst.mode == MODE_DOWNLOADS && pst.cand_count == 0);
+        }
+        kdown_state_free(&pst);
+    }
+}
+
 int main(void) {
     printf("Running kdown unit tests:\n");
     RUN_TEST(test_quality_and_enum_helpers);
@@ -2250,6 +2493,7 @@ int main(void) {
     RUN_TEST(test_quality_filtering_and_video_rename_suffix);
     RUN_TEST(test_picker_upgrade_formats_opts_and_snapshots);
     RUN_TEST(test_subtitles_probe_compat_and_huge_json);
+    RUN_TEST(test_gif_routing_and_mixed_page_probe);
     RUN_TEST(test_state_management);
     RUN_TEST(test_native_messaging_and_ipc);
     RUN_TEST(test_ipc_socket_split_writes);

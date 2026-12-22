@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#define KDOWN_CAND_ROW_H 54
+
 /* Immediate-mode kbit_ui draw entry point (zero Wayland dependencies, zero malloc).
  * Renders the full kdown frame into ui->canvas, populates ui->nodes with stable IDs
  * for kbit_test / KBIT_INSPECT, and reports any clicked element in *out_clicked. */
@@ -21,5 +23,8 @@ kdown_hit_t ui_hit_test(int w, int h, int scale, const kdown_state_t *st,
 
 /* Return how many list rows fit in the main list area for scroll clamping. */
 int ui_visible_rows(int h, int scale, kdown_mode_t mode);
+
+/* Return true if candidate matches the active picker filter text. */
+bool ui_cand_matches_filter(const kdown_candidate_t *cand, const char *filter);
 
 #endif /* KDOWN_UI_H */
