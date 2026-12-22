@@ -7,13 +7,115 @@
   const MENU_INTERCEPT_ID = "kdown-toggle-intercept";
   const STORAGE_KEY_INTERCEPT = "interceptDownloads";
 
+  const IMAGE_EXTS = new Set([
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "avif",
+    "bmp", "tif", "tiff", "svg", "svgz", "ico", "cur", "heic", "heif", "jxl"
+  ]);
+  const MIME_EXT_MAP = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/avif": "avif",
+    "image/bmp": "bmp",
+    "image/svg+xml": "svg",
+    "image/tiff": "tiff",
+    "image/x-icon": "ico"
+  };
+
   const badgeTimers = new Map();
+  const selfDownloadUrls = new Set();
   let interceptCache = null;
   let menuSetupPromise = null;
 
   function isHttpUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
     return raw.startsWith("http://") || raw.startsWith("https://");
+  }
+
+  function isFallbackImageUrl(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    return raw.startsWith("data:image/") || raw.startsWith("blob:");
+  }
+
+  function extOfName(name) {
+    if (!name || typeof name !== "string") return "";
+    const trimmed = name.trim().toLowerCase();
+    const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || dot === base.length - 1) return "";
+    return base.slice(dot + 1);
+  }
+
+  function isImageName(name) {
+    const ext = extOfName(name);
+    return ext !== "" && IMAGE_EXTS.has(ext);
+  }
+
+  function isImageMime(mime) {
+    if (!mime || typeof mime !== "string") return false;
+    const lower = mime.split(";")[0].trim().toLowerCase();
+    return lower.startsWith("image/");
+  }
+
+  function isImageUrl(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    try {
+      const u = new URL(raw);
+      const ext = extOfName(u.pathname);
+      if (ext !== "") return IMAGE_EXTS.has(ext);
+      const fmt = (u.searchParams.get("format") || u.searchParams.get("fm") || "")
+        .trim()
+        .toLowerCase();
+      return fmt !== "" && IMAGE_EXTS.has(fmt);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  const GIF_HOSTS = [
+    "tenor.com",
+    "giphy.com",
+    "gfycat.com",
+    "gifbin.com",
+    "makeagif.com",
+    "gifer.com",
+    "klipy.com"
+  ];
+
+  function isGifHost(host) {
+    if (!host) return false;
+    const h = host.toLowerCase();
+    for (let i = 0; i < GIF_HOSTS.length; i++) {
+      const g = GIF_HOSTS[i];
+      if (h === g || h.endsWith(`.${g}`)) return true;
+    }
+    return false;
+  }
+
+  function isGifUrl(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    try {
+      const u = new URL(raw);
+      const host = u.hostname.toLowerCase();
+      const path = u.pathname.toLowerCase();
+      if (isGifHost(host)) return true;
+      if (host === "video.twimg.com" && path.includes("/tweet_video/")) return true;
+      const ext = extOfName(path);
+      if (ext !== "") return ext === "gif" || ext === "gifv" || ext === "apng";
+      const fmt = (u.searchParams.get("format") || u.searchParams.get("fm") || "")
+        .trim()
+        .toLowerCase();
+      return fmt === "gif" || fmt === "gifv" || fmt === "apng";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isNonVideoMediaUrl(raw) {
+    return isGifUrl(raw) || isImageUrl(raw);
   }
 
   function isTorrentName(name) {
@@ -73,11 +175,56 @@
       try {
         last = decodeURIComponent(last);
       } catch (_) {
-        // Keep raw segment if percent-encoding is malformed.
       }
-      return basenameOf(last);
+      const base = basenameOf(last);
+      if (!base) return "";
+      if (!extOfName(base)) {
+        const fmt = (u.searchParams.get("format") || u.searchParams.get("fm") || "")
+          .trim()
+          .toLowerCase();
+        if (fmt && IMAGE_EXTS.has(fmt)) {
+          return basenameOf(`${base}.${fmt}`);
+        }
+      }
+      return base;
     } catch (_) {
       return "";
+    }
+  }
+
+  function sanitizeFallbackFilename(name, fallbackUrl) {
+    let base = basenameOf(name || "");
+    if (!base) base = "image";
+    base = base.replace(/^\.+/, "") || "image";
+    if (!extOfName(base)) {
+      let ext = "png";
+      if (typeof fallbackUrl === "string" && fallbackUrl.startsWith("data:")) {
+        const semi = fallbackUrl.indexOf(";");
+        const comma = fallbackUrl.indexOf(",");
+        const end = semi >= 0 ? Math.min(semi, comma >= 0 ? comma : semi) : comma;
+        if (end > 5) {
+          const mime = fallbackUrl.slice(5, end).trim().toLowerCase();
+          if (MIME_EXT_MAP[mime]) ext = MIME_EXT_MAP[mime];
+        }
+      }
+      base = basenameOf(`${base}.${ext}`) || `image.${ext}`;
+    }
+    return base;
+  }
+
+  function getSelfExtensionId() {
+    try {
+      return (browser.runtime && browser.runtime.id) || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async function broadcastStopPicker(tabId) {
+    if (typeof tabId !== "number") return;
+    try {
+      await browser.tabs.sendMessage(tabId, { type: "stopImagePick" });
+    } catch (_) {
     }
   }
 
@@ -98,17 +245,18 @@
     badgeTimers.set(key, timer);
   }
 
-  function dedupMedia(pageUrl, rawList) {
+  function dedupMedia(pageUrl, rawList, kind) {
     const out = [];
     const seen = new Set();
+    const filterNonVideo = kind === "media";
     if (pageUrl) seen.add(pageUrl);
     if (!Array.isArray(rawList)) return out;
     for (let i = 0; i < rawList.length && out.length < MAX_MEDIA; i++) {
       const item = rawList[i];
-      if (isSupportedUrl(item) && !seen.has(item)) {
-        seen.add(item);
-        out.push(item);
-      }
+      if (!isSupportedUrl(item) || seen.has(item)) continue;
+      if (filterNonVideo && isNonVideoMediaUrl(item)) continue;
+      seen.add(item);
+      out.push(item);
     }
     return out;
   }
@@ -206,7 +354,7 @@
         : "auto";
     const title = sanitizeText(opts.title || "", 512);
     const filename = basenameOf(opts.filename || "");
-    const media = dedupMedia(url, opts.media);
+    const media = dedupMedia(url, opts.media, kind);
 
     const payload = {
       url,
@@ -292,7 +440,7 @@
           }
         }
       }
-      if (isHttpUrl(msg.frameUrl) && msg.frameUrl !== url) {
+      if (isHttpUrl(msg.frameUrl) && msg.frameUrl !== url && !isNonVideoMediaUrl(msg.frameUrl)) {
         media.unshift(msg.frameUrl);
       }
     }
@@ -348,7 +496,7 @@
 
     const filename = extractFilenameFromUrl(url);
     const title = info.linkText || filename || (tab && tab.title) || "";
-    const kind = isMediaElem ? "media" : "file";
+    const kind = isMediaElem && !isGifUrl(url) ? "media" : "file";
 
     await sendToNative(tabId, {
       url,
@@ -359,13 +507,101 @@
     });
   }
 
+  async function startImagePickOnActiveTab() {
+    const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+    if (!tabs || tabs.length === 0 || typeof tabs[0].id !== "number") {
+      return { ok: false, error: "No active tab" };
+    }
+    const tab = tabs[0];
+    if (tab.url && !isHttpUrl(tab.url)) {
+      return { ok: false, error: "Only http/https tabs supported" };
+    }
+
+    let ok = false;
+    try {
+      const resp = await browser.tabs.sendMessage(
+        tab.id,
+        { type: "startImagePick" },
+        { frameId: 0 }
+      );
+      ok = Boolean(!resp || resp.ok !== false);
+    } catch (_) {
+      ok = false;
+    }
+
+    try {
+      await browser.tabs.sendMessage(tab.id, { type: "startImagePick" });
+      ok = true;
+    } catch (_) {
+    }
+
+    if (!ok) {
+      flashBadge(tab.id, "!", "#b91c1c");
+      return { ok: false, error: "Reload tab to enable picker" };
+    }
+    return { ok: true };
+  }
+
+  async function handlePickedImage(msg, sender) {
+    const tab = sender && sender.tab;
+    const tabId = tab && typeof tab.id === "number" ? tab.id : undefined;
+    await broadcastStopPicker(tabId);
+
+    if (msg.error) {
+      flashBadge(tabId, "!", "#b91c1c");
+      return { ok: false, error: sanitizeText(msg.error, 128) };
+    }
+
+    if (isSupportedUrl(msg.url)) {
+      const filename = basenameOf(msg.filename || "") || extractFilenameFromUrl(msg.url);
+      const title = msg.title || filename || (tab && tab.title) || "";
+      const ok = await sendToNative(tabId, {
+        url: msg.url,
+        title,
+        filename,
+        kind: "file",
+        media: []
+      });
+      return ok ? { ok: true } : { ok: false, error: "kdown host unavailable" };
+    }
+
+    if (isFallbackImageUrl(msg.fallbackUrl)) {
+      const filename = sanitizeFallbackFilename(msg.filename, msg.fallbackUrl);
+      selfDownloadUrls.add(msg.fallbackUrl);
+      try {
+        await browser.downloads.download({
+          url: msg.fallbackUrl,
+          filename,
+          saveAs: false
+        });
+        flashBadge(tabId, "OK", "#15803d");
+        return { ok: true };
+      } catch (_) {
+        flashBadge(tabId, "!", "#b91c1c");
+        return { ok: false, error: "Image download failed" };
+      } finally {
+        setTimeout(() => {
+          selfDownloadUrls.delete(msg.fallbackUrl);
+        }, 5000);
+      }
+    }
+
+    flashBadge(tabId, "!", "#b91c1c");
+    return { ok: false, error: "No supported image URL" };
+  }
+
   async function handleDownloadCreated(downloadItem) {
     if (!downloadItem || typeof downloadItem.id !== "number") return;
     if (downloadItem.state === "complete" || downloadItem.state === "interrupted") return;
 
-    if (!(await isInterceptEnabled())) return;
+    const selfId = getSelfExtensionId();
+    if (selfId && downloadItem.byExtensionId === selfId) return;
 
-    const url = downloadItem.finalUrl || downloadItem.url || "";
+    const rawUrl = downloadItem.url || "";
+    const finalUrl = downloadItem.finalUrl || "";
+    if (selfDownloadUrls.has(rawUrl) || selfDownloadUrls.has(finalUrl)) return;
+
+    const url = finalUrl || rawUrl;
     if (!isSupportedUrl(url)) return;
 
     if (
@@ -375,13 +611,38 @@
       return;
     }
 
-    if (isHtmlMime(downloadItem.mime)) return;
+    if (isHtmlMime(downloadItem.mime) || isImageMime(downloadItem.mime)) return;
 
     const baseName = basenameOf(downloadItem.filename || "");
-    if (isTorrentName(baseName) || isHtmlName(baseName)) return;
+    if (isTorrentName(baseName) || isHtmlName(baseName) || isImageName(baseName)) return;
 
     const filename = baseName || extractFilenameFromUrl(url);
-    if (isTorrentName(filename) || isHtmlName(filename)) return;
+    if (isTorrentName(filename) || isHtmlName(filename) || isImageName(filename)) return;
+    if (isImageUrl(url) || isImageUrl(rawUrl)) return;
+
+    if (!(await isInterceptEnabled())) return;
+
+    let pausedByUs = false;
+    if (typeof browser.downloads.pause === "function") {
+      try {
+        await browser.downloads.pause(downloadItem.id);
+        pausedByUs = true;
+      } catch (_) {
+      }
+    }
+
+    if (typeof browser.downloads.search === "function") {
+      try {
+        const items = await browser.downloads.search({ id: downloadItem.id });
+        if (Array.isArray(items) && items.length > 0) {
+          const cur = items[0];
+          if (cur.state === "complete" || cur.state === "interrupted") {
+            return;
+          }
+        }
+      } catch (_) {
+      }
+    }
 
     const ok = await sendToNative(undefined, {
       url,
@@ -391,18 +652,19 @@
       media: []
     });
 
-    /* Only cancel & erase Firefox's download if kdown confirmed {"ok":true}.
-       Otherwise leave Firefox's download untouched (zero broken downloads). */
     if (ok) {
       try {
         await browser.downloads.cancel(downloadItem.id);
       } catch (_) {
-        // Download may have already finished or been cancelled.
       }
       try {
         await browser.downloads.erase({ id: downloadItem.id });
       } catch (_) {
-        // Ignore erase errors.
+      }
+    } else if (pausedByUs && typeof browser.downloads.resume === "function") {
+      try {
+        await browser.downloads.resume(downloadItem.id);
+      } catch (_) {
       }
     }
   }
@@ -440,6 +702,18 @@
         }
         return grabTab(tabs[0]);
       });
+    }
+    if (msg.type === "startImagePick") {
+      return startImagePickOnActiveTab();
+    }
+    if (msg.type === "stopImagePick") {
+      const tabId = sender && sender.tab && typeof sender.tab.id === "number"
+        ? sender.tab.id
+        : undefined;
+      return broadcastStopPicker(tabId);
+    }
+    if (msg.type === "pickImage") {
+      return handlePickedImage(msg, sender);
     }
     return undefined;
   });

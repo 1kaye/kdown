@@ -6,6 +6,7 @@
   const toggleDesc = document.getElementById("watcher-desc");
   const badge = document.getElementById("watcher-badge");
   const btnGrab = document.getElementById("btn-grab");
+  const btnPickImage = document.getElementById("btn-pick-image");
   const statusEl = document.getElementById("status");
 
   let watcherEnabled = false;
@@ -80,6 +81,23 @@
       setStatus("Failed to contact kdown", "err");
     } finally {
       btnGrab.disabled = false;
+    }
+  });
+
+  btnPickImage.addEventListener("click", async () => {
+    btnPickImage.disabled = true;
+    setStatus("Activating image picker...", "");
+    try {
+      const resp = await browser.runtime.sendMessage({ type: "startImagePick" });
+      if (resp && resp.ok) {
+        window.close();
+        return;
+      }
+      setStatus((resp && resp.error) || "Cannot pick images on this page", "err");
+    } catch (_) {
+      setStatus("Failed to activate image picker", "err");
+    } finally {
+      btnPickImage.disabled = false;
     }
   });
 

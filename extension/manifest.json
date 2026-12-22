@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "kdown",
-  "version": "1.2.0",
-  "description": "Send videos and direct file downloads to kdown (Super+Alt+D / right-click / optional link watcher).",
+  "version": "1.3.0",
+  "description": "Send videos, file downloads, and picked images to kdown (Super+Alt+D / right-click / Cursor + picker / link watcher).",
   "browser_specific_settings": {
     "gecko": {
       "id": "kdown@kdown.local",
